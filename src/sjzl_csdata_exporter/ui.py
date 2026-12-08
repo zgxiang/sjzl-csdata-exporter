@@ -490,72 +490,7 @@ class ExportApp:
         ).pack(side="right", padx=(12, 0))
 
         # ==============================================================
-        # 3. 底部固定导出操作区（永不被表格/日志挤压裁切）
-        # ==============================================================
-        dock_outer = ttk.Frame(self.root, style="App.TFrame", padding=(14, 0, 14, 10))
-        dock_outer.pack(side="bottom", fill="x")
-        dock_border, dock = _make_card(dock_outer, padding=(14, 10))
-        dock_border.pack(fill="x")
-
-        # 导出目录行
-        output_bar = ttk.Frame(dock, style="Card.TFrame")
-        output_bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(output_bar, text="导出目录").pack(side="left")
-        self.output_entry = ttk.Entry(
-            output_bar, textvariable=self.output_var, state="readonly"
-        )
-        self.output_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
-        self.change_folder_button = ttk.Button(
-            output_bar, text="更改…", style="Tool.TButton", command=self.choose_output_folder
-        )
-        self.change_folder_button.pack(side="left")
-        self.open_folder_button = ttk.Button(
-            output_bar, text="打开文件夹", style="Tool.TButton", command=self.open_output_folder
-        )
-        self.open_folder_button.pack(side="left", padx=(6, 0))
-
-        # 导出按钮与进度条行
-        actions = ttk.Frame(dock, style="Card.TFrame")
-        actions.pack(fill="x")
-        self.start_button = ttk.Button(
-            actions, text="开始导出", style="Primary.TButton", command=self.start_export
-        )
-        self.start_button.pack(side="left")
-        self.export_selected_button = ttk.Button(
-            actions,
-            text="仅导出所选",
-            style="Secondary.TButton",
-            command=self.start_export_selected,
-            state="disabled",
-        )
-        self.export_selected_button.pack(side="left", padx=(8, 0))
-        self.retry_failed_button = ttk.Button(
-            actions,
-            text="重试失败项",
-            style="Secondary.TButton",
-            command=self.retry_failed_tasks,
-            state="disabled",
-        )
-        self.retry_failed_button.pack(side="left", padx=(8, 0))
-        self.cancel_button = ttk.Button(
-            actions,
-            text="取消导出",
-            style="Secondary.TButton",
-            command=self.cancel_export,
-            state="disabled",
-        )
-        self.cancel_button.pack(side="left", padx=(8, 0))
-
-        self.progress = ttk.Progressbar(
-            actions, mode="determinate", style="Modern.Horizontal.TProgressbar"
-        )
-        self.progress.pack(side="left", fill="x", expand=True, padx=(16, 10))
-        ttk.Label(
-            actions, textvariable=self.progress_text_var, style="Muted.TLabel", width=8, anchor="e"
-        ).pack(side="right")
-
-        # ==============================================================
-        # 4. 中部主内容区（顶部添加卡片 + 可拖动分栏：任务卡片 / 日志卡片）
+        # 3. 中部主内容区（添加台区 + 可拖动分栏：上方[任务表格 + 导出操作区]，下方[运行记录]）
         # ==============================================================
         body = ttk.Frame(self.root, style="App.TFrame", padding=(14, 10, 14, 10))
         body.pack(side="top", fill="both", expand=True)
@@ -613,13 +548,75 @@ class ExportApp:
         )
         self.batch_button.pack(side="left", padx=(8, 0))
 
-        # 中部可拖动分栏（上方任务表格卡片，下方运行记录卡片）
+        # 中部可拖动分栏（上方：任务表格 + 固定底部的导出操作卡片；下方：运行记录卡片）
         paned = ttk.PanedWindow(body, orient="vertical", style="App.TPanedwindow")
         paned.pack(side="top", fill="both", expand=True)
 
-        # --- 任务表格卡片 ---
-        task_border, task_card = _make_card(paned, padding=(12, 10))
-        paned.add(task_border, weight=3)
+        top_pane = ttk.Frame(paned, style="App.TFrame")
+        paned.add(top_pane, weight=3)
+
+        # 先 side="bottom" pack 导出操作卡片，确保无论表格多高都永不被挤压裁切
+        dock_border, dock = _make_card(top_pane, padding=(14, 10))
+        dock_border.pack(side="bottom", fill="x", pady=(10, 0))
+
+        output_bar = ttk.Frame(dock, style="Card.TFrame")
+        output_bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(output_bar, text="导出目录").pack(side="left")
+        self.output_entry = ttk.Entry(
+            output_bar, textvariable=self.output_var, state="readonly"
+        )
+        self.output_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.change_folder_button = ttk.Button(
+            output_bar, text="更改…", style="Tool.TButton", command=self.choose_output_folder
+        )
+        self.change_folder_button.pack(side="left")
+        self.open_folder_button = ttk.Button(
+            output_bar, text="打开文件夹", style="Tool.TButton", command=self.open_output_folder
+        )
+        self.open_folder_button.pack(side="left", padx=(6, 0))
+
+        actions = ttk.Frame(dock, style="Card.TFrame")
+        actions.pack(fill="x")
+        self.start_button = ttk.Button(
+            actions, text="开始导出", style="Primary.TButton", command=self.start_export
+        )
+        self.start_button.pack(side="left")
+        self.export_selected_button = ttk.Button(
+            actions,
+            text="仅导出所选",
+            style="Secondary.TButton",
+            command=self.start_export_selected,
+            state="disabled",
+        )
+        self.export_selected_button.pack(side="left", padx=(8, 0))
+        self.retry_failed_button = ttk.Button(
+            actions,
+            text="重试失败项",
+            style="Secondary.TButton",
+            command=self.retry_failed_tasks,
+            state="disabled",
+        )
+        self.retry_failed_button.pack(side="left", padx=(8, 0))
+        self.cancel_button = ttk.Button(
+            actions,
+            text="取消导出",
+            style="Secondary.TButton",
+            command=self.cancel_export,
+            state="disabled",
+        )
+        self.cancel_button.pack(side="left", padx=(8, 0))
+
+        self.progress = ttk.Progressbar(
+            actions, mode="determinate", style="Modern.Horizontal.TProgressbar"
+        )
+        self.progress.pack(side="left", fill="x", expand=True, padx=(16, 10))
+        ttk.Label(
+            actions, textvariable=self.progress_text_var, style="Muted.TLabel", width=8, anchor="e"
+        ).pack(side="right")
+
+        # --- 任务表格卡片（占满 top_pane 剩余空间） ---
+        task_border, task_card = _make_card(top_pane, padding=(12, 10))
+        task_border.pack(side="top", fill="both", expand=True)
 
         task_header = ttk.Frame(task_card, style="Card.TFrame")
         task_header.pack(fill="x", pady=(0, 8))
