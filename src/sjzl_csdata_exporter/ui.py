@@ -1,4 +1,4 @@
-"""采集数据导出工具 Tkinter 图形界面。"""
+"""采集数据导出工具 Tkinter 图形界面（Fluent 浅色卡片风格）。"""
 
 from __future__ import annotations
 
@@ -29,6 +29,31 @@ from .exporter import (
     test_db_connection,
 )
 
+# 配色方案（与 CS 导出图标青蓝主色协调的 Fluent 浅色主题）
+PALETTE = {
+    "bg": "#F3F5F9",           # 窗口底色
+    "surface": "#FFFFFF",      # 卡片/栏位白底
+    "surface_alt": "#F8FAFC",  # 表头/次级区域
+    "border": "#DCE3EC",       # 细边框
+    "border_strong": "#CBD5E1",
+    "text": "#0F172A",         # 主文字
+    "text_muted": "#64748B",   # 次级提示文字
+    "primary": "#0F6CBD",      # 主按钮蓝
+    "primary_hover": "#115EA3",
+    "primary_active": "#0C4A82",
+    "primary_soft": "#E6F2FB", # 浅蓝高亮/选中底色
+    "btn_hover": "#EEF2F7",
+    "btn_active": "#E2E8F0",
+    "disabled_bg": "#E2E8F0",
+    "disabled_fg": "#94A3B8",
+    "success": "#15803D",
+    "success_bg": "#DCFCE7",
+    "warn": "#B45309",
+    "error": "#DC2626",
+    "error_bg": "#FEE2E2",
+    "running": "#0F6CBD",
+}
+
 STATUS_LABELS: dict[str, str] = {
     "pending": "待导出",
     "running": "导出中…",
@@ -40,9 +65,12 @@ STATUS_LABELS: dict[str, str] = {
 
 def center_on_screen(window: tk.Tk, width: int, height: int) -> None:
     window.update_idletasks()
-    x = max(0, (window.winfo_screenwidth() - width) // 2)
-    y = max(0, (window.winfo_screenheight() - height) // 2)
-    window.geometry(f"{width}x{height}+{x}+{y}")
+    sw, sh = window.winfo_screenwidth(), window.winfo_screenheight()
+    w = min(width, max(760, sw - 80))
+    h = min(height, max(580, sh - 100))
+    x = max(0, (sw - w) // 2)
+    y = max(0, (sh - h) // 2)
+    window.geometry(f"{w}x{h}+{x}+{y}")
 
 
 def center_window(window: tk.Toplevel, parent: tk.Misc) -> None:
@@ -92,12 +120,275 @@ def _apply_app_icon(root: tk.Tk) -> None:
             pass
 
 
+def _configure_styles(root: tk.Tk) -> None:
+    style = ttk.Style(root)
+    if "clam" in style.theme_names():
+        style.theme_use("clam")
+
+    root.configure(background=PALETTE["bg"])
+
+    # Frame 样式
+    style.configure("App.TFrame", background=PALETTE["bg"])
+    style.configure("Card.TFrame", background=PALETTE["surface"])
+    style.configure("Header.TFrame", background=PALETTE["surface"])
+    style.configure("StatusBar.TFrame", background=PALETTE["surface"])
+    style.configure("App.TPanedwindow", background=PALETTE["bg"])
+    style.configure("Sash", sashthickness=8, gripcount=0)
+
+    # Label 样式
+    style.configure(
+        "TLabel",
+        background=PALETTE["surface"],
+        foreground=PALETTE["text"],
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.configure(
+        "Muted.TLabel",
+        background=PALETTE["surface"],
+        foreground=PALETTE["text_muted"],
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.configure(
+        "SectionTitle.TLabel",
+        background=PALETTE["surface"],
+        foreground=PALETTE["text"],
+        font=("Microsoft YaHei UI", 10, "bold"),
+    )
+    style.configure(
+        "AppTitle.TLabel",
+        background=PALETTE["surface"],
+        foreground=PALETTE["text"],
+        font=("Microsoft YaHei UI", 12, "bold"),
+    )
+    style.configure(
+        "Badge.TLabel",
+        background=PALETTE["primary_soft"],
+        foreground=PALETTE["primary"],
+        font=("Microsoft YaHei UI", 8, "bold"),
+        padding=(7, 2),
+    )
+    style.configure(
+        "StatusText.TLabel",
+        background=PALETTE["surface"],
+        foreground=PALETTE["text"],
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.configure(
+        "Dialog.TFrame",
+        background=PALETTE["bg"],
+    )
+    style.configure(
+        "Dialog.TLabel",
+        background=PALETTE["bg"],
+        foreground=PALETTE["text"],
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.configure(
+        "DialogMuted.TLabel",
+        background=PALETTE["bg"],
+        foreground=PALETTE["text_muted"],
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.configure(
+        "Dialog.TCheckbutton",
+        background=PALETTE["bg"],
+        foreground=PALETTE["text"],
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.map("Dialog.TCheckbutton", background=[("active", PALETTE["bg"])])
+
+    # 主按钮（蓝色强调）
+    style.configure(
+        "Primary.TButton",
+        background=PALETTE["primary"],
+        foreground="#FFFFFF",
+        bordercolor=PALETTE["primary"],
+        lightcolor=PALETTE["primary"],
+        darkcolor=PALETTE["primary"],
+        borderwidth=1,
+        focuscolor=PALETTE["primary_hover"],
+        font=("Microsoft YaHei UI", 9, "bold"),
+        padding=(16, 6),
+        relief="flat",
+    )
+    style.map(
+        "Primary.TButton",
+        background=[
+            ("disabled", PALETTE["disabled_bg"]),
+            ("pressed", PALETTE["primary_active"]),
+            ("active", PALETTE["primary_hover"]),
+        ],
+        foreground=[("disabled", PALETTE["disabled_fg"])],
+        bordercolor=[
+            ("disabled", PALETTE["disabled_bg"]),
+            ("pressed", PALETTE["primary_active"]),
+            ("active", PALETTE["primary_hover"]),
+        ],
+    )
+
+    # 次级按钮（白底细边框）
+    style.configure(
+        "Secondary.TButton",
+        background=PALETTE["surface"],
+        foreground=PALETTE["text"],
+        bordercolor=PALETTE["border_strong"],
+        lightcolor=PALETTE["surface"],
+        darkcolor=PALETTE["surface"],
+        borderwidth=1,
+        focuscolor=PALETTE["border_strong"],
+        font=("Microsoft YaHei UI", 9),
+        padding=(12, 6),
+        relief="flat",
+    )
+    style.map(
+        "Secondary.TButton",
+        background=[
+            ("disabled", PALETTE["surface_alt"]),
+            ("pressed", PALETTE["btn_active"]),
+            ("active", PALETTE["btn_hover"]),
+        ],
+        foreground=[("disabled", PALETTE["disabled_fg"])],
+        bordercolor=[
+            ("disabled", PALETTE["border"]),
+            ("active", "#94A3B8"),
+        ],
+    )
+
+    # 紧凑工具栏按钮
+    style.configure(
+        "Tool.TButton",
+        background=PALETTE["surface_alt"],
+        foreground=PALETTE["text"],
+        bordercolor=PALETTE["border"],
+        lightcolor=PALETTE["surface_alt"],
+        darkcolor=PALETTE["surface_alt"],
+        borderwidth=1,
+        focuscolor=PALETTE["border"],
+        font=("Microsoft YaHei UI", 9),
+        padding=(10, 4),
+        relief="flat",
+    )
+    style.map(
+        "Tool.TButton",
+        background=[
+            ("disabled", PALETTE["surface_alt"]),
+            ("pressed", PALETTE["btn_active"]),
+            ("active", PALETTE["btn_hover"]),
+        ],
+        foreground=[("disabled", PALETTE["disabled_fg"])],
+    )
+
+    # 输入框与下拉框
+    style.configure(
+        "TEntry",
+        fieldbackground="#FFFFFF",
+        foreground=PALETTE["text"],
+        bordercolor=PALETTE["border_strong"],
+        lightcolor=PALETTE["border_strong"],
+        darkcolor=PALETTE["border_strong"],
+        insertcolor=PALETTE["text"],
+        padding=(8, 5),
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.map(
+        "TEntry",
+        bordercolor=[("focus", PALETTE["primary"]), ("disabled", PALETTE["border"])],
+        fieldbackground=[("readonly", PALETTE["surface_alt"]), ("disabled", PALETTE["surface_alt"])],
+    )
+
+    style.configure(
+        "TCombobox",
+        fieldbackground="#FFFFFF",
+        background=PALETTE["surface_alt"],
+        foreground=PALETTE["text"],
+        bordercolor=PALETTE["border_strong"],
+        arrowcolor=PALETTE["text_muted"],
+        padding=(8, 5),
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.map(
+        "TCombobox",
+        bordercolor=[("focus", PALETTE["primary"])],
+        fieldbackground=[("readonly", "#FFFFFF"), ("disabled", PALETTE["surface_alt"])],
+    )
+
+    # 表格 Treeview
+    style.configure(
+        "Modern.Treeview",
+        background="#FFFFFF",
+        fieldbackground="#FFFFFF",
+        foreground=PALETTE["text"],
+        bordercolor=PALETTE["border"],
+        borderwidth=0,
+        rowheight=30,
+        font=("Microsoft YaHei UI", 9),
+    )
+    style.map(
+        "Modern.Treeview",
+        background=[("selected", PALETTE["primary_soft"])],
+        foreground=[("selected", PALETTE["text"])],
+    )
+    style.configure(
+        "Modern.Treeview.Heading",
+        background=PALETTE["surface_alt"],
+        foreground="#334155",
+        bordercolor=PALETTE["border"],
+        relief="flat",
+        padding=(8, 7),
+        font=("Microsoft YaHei UI", 9, "bold"),
+    )
+    style.map(
+        "Modern.Treeview.Heading",
+        background=[("active", PALETTE["btn_hover"])],
+    )
+
+    # 进度条
+    style.configure(
+        "Modern.Horizontal.TProgressbar",
+        troughcolor="#E2E8F0",
+        background=PALETTE["primary"],
+        bordercolor="#E2E8F0",
+        lightcolor=PALETTE["primary"],
+        darkcolor=PALETTE["primary"],
+        thickness=10,
+    )
+
+    # 滚动条
+    style.configure(
+        "Vertical.TScrollbar",
+        background="#CBD5E1",
+        troughcolor=PALETTE["surface_alt"],
+        bordercolor=PALETTE["surface_alt"],
+        arrowcolor=PALETTE["text_muted"],
+        relief="flat",
+    )
+    style.map("Vertical.TScrollbar", background=[("active", "#94A3B8")])
+
+    # 分隔线
+    style.configure("TSeparator", background=PALETTE["border"])
+
+
+def _make_card(parent: tk.Misc, *, padding: tuple[int, int] | int = (12, 10)) -> tuple[tk.Frame, ttk.Frame]:
+    """创建带 1px 柔和边框的白色卡片容器。"""
+    border_frame = tk.Frame(
+        parent,
+        background=PALETTE["surface"],
+        highlightbackground=PALETTE["border"],
+        highlightthickness=1,
+        bd=0,
+    )
+    inner = ttk.Frame(border_frame, style="Card.TFrame", padding=padding)
+    inner.pack(fill="both", expand=True)
+    return border_frame, inner
+
+
 class ExportApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(APP_NAME)
-        self.root.minsize(780, 580)
+        self.root.minsize(840, 620)
         _apply_app_icon(self.root)
+        _configure_styles(self.root)
 
         self.settings: dict[str, Any] = load_settings()
         self.busy = False
@@ -123,7 +414,7 @@ class ExportApp:
         self.progress_text_var = tk.StringVar(value="0 / 0")
 
         self._build_ui()
-        center_on_screen(self.root, 940, 700)
+        center_on_screen(self.root, 1020, 760)
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(50, self.process_ui_queue)
@@ -144,134 +435,259 @@ class ExportApp:
         self._sync_action_states()
         self.log(f"已载入 {len(initial_tasks)} 个台区任务。")
         if not self.settings.get("db", {}).get("host"):
-            self.status_var.set("首次使用：请先完成数据库连接与导出配置")
+            self.status_var.set("首次使用：请先点击右上角“系统配置”完成数据库连接设置")
             self.root.after(400, self.open_settings)
 
     def _build_ui(self) -> None:
-        style = ttk.Style(self.root)
-        style.configure("TLabel", font=("Microsoft YaHei UI", 9))
-        style.configure("TButton", font=("Microsoft YaHei UI", 9), padding=(10, 4))
-        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("Treeview", rowheight=28, font=("Microsoft YaHei UI", 9))
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("Accent.TButton", font=("Microsoft YaHei UI", 9, "bold"), padding=(14, 6))
-        style.configure("Status.TLabel", font=("Microsoft YaHei UI", 9), foreground="#333333")
+        # ==============================================================
+        # 1. 顶部固定应用标题栏（白色栏 + 底部细分割线）
+        # ==============================================================
+        header_wrap = tk.Frame(self.root, background=PALETTE["surface"])
+        header_wrap.pack(side="top", fill="x")
+        header = ttk.Frame(header_wrap, style="Header.TFrame", padding=(16, 10))
+        header.pack(fill="x")
 
-        outer = ttk.Frame(self.root, padding=(14, 12, 14, 6))
-        outer.pack(fill="both", expand=True)
-
-        # 1. 添加台区栏
-        add_row = ttk.LabelFrame(
-            outer,
-            text="添加台区（回车添加；支持逗号/空格分隔，或直接粘贴 Excel 多行编号）",
-            padding=(10, 8),
+        ttk.Label(header, text=APP_NAME, style="AppTitle.TLabel").pack(side="left")
+        ttk.Label(header, text="CS 专用 · AES-256 加密导出", style="Badge.TLabel").pack(
+            side="left", padx=(10, 0)
         )
-        add_row.pack(fill="x", pady=(0, 10))
 
+        self.settings_button = ttk.Button(
+            header, text="系统配置…", style="Secondary.TButton", command=self.open_settings
+        )
+        self.settings_button.pack(side="right")
+
+        self.db_status_label = tk.Label(
+            header,
+            text="",
+            font=("Microsoft YaHei UI", 9),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.db_status_label.pack(side="right", padx=(0, 10))
+        self.db_status_label.bind("<Button-1>", lambda _e: self.open_settings())
+
+        tk.Frame(header_wrap, height=1, background=PALETTE["border"]).pack(fill="x")
+
+        # ==============================================================
+        # 2. 底部固定状态栏（最先 side="bottom" pack，绝不被挤压消失）
+        # ==============================================================
+        status_wrap = tk.Frame(self.root, background=PALETTE["surface"])
+        status_wrap.pack(side="bottom", fill="x")
+        tk.Frame(status_wrap, height=1, background=PALETTE["border"]).pack(fill="x")
+        status_bar = ttk.Frame(status_wrap, style="StatusBar.TFrame", padding=(16, 6))
+        status_bar.pack(fill="x")
+
+        ttk.Label(
+            status_bar, textvariable=self.status_var, style="StatusText.TLabel", anchor="w"
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Label(
+            status_bar,
+            text="快捷键：Ctrl+A 全选 · Ctrl+C 复制编号 · F5 刷新 · Del 删除",
+            style="Muted.TLabel",
+            anchor="e",
+        ).pack(side="right", padx=(12, 0))
+
+        # ==============================================================
+        # 3. 底部固定导出操作区（永不被表格/日志挤压裁切）
+        # ==============================================================
+        dock_outer = ttk.Frame(self.root, style="App.TFrame", padding=(14, 0, 14, 10))
+        dock_outer.pack(side="bottom", fill="x")
+        dock_border, dock = _make_card(dock_outer, padding=(14, 10))
+        dock_border.pack(fill="x")
+
+        # 导出目录行
+        output_bar = ttk.Frame(dock, style="Card.TFrame")
+        output_bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(output_bar, text="导出目录").pack(side="left")
+        self.output_entry = ttk.Entry(
+            output_bar, textvariable=self.output_var, state="readonly"
+        )
+        self.output_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.change_folder_button = ttk.Button(
+            output_bar, text="更改…", style="Tool.TButton", command=self.choose_output_folder
+        )
+        self.change_folder_button.pack(side="left")
+        self.open_folder_button = ttk.Button(
+            output_bar, text="打开文件夹", style="Tool.TButton", command=self.open_output_folder
+        )
+        self.open_folder_button.pack(side="left", padx=(6, 0))
+
+        # 导出按钮与进度条行
+        actions = ttk.Frame(dock, style="Card.TFrame")
+        actions.pack(fill="x")
+        self.start_button = ttk.Button(
+            actions, text="开始导出", style="Primary.TButton", command=self.start_export
+        )
+        self.start_button.pack(side="left")
+        self.export_selected_button = ttk.Button(
+            actions,
+            text="仅导出所选",
+            style="Secondary.TButton",
+            command=self.start_export_selected,
+            state="disabled",
+        )
+        self.export_selected_button.pack(side="left", padx=(8, 0))
+        self.retry_failed_button = ttk.Button(
+            actions,
+            text="重试失败项",
+            style="Secondary.TButton",
+            command=self.retry_failed_tasks,
+            state="disabled",
+        )
+        self.retry_failed_button.pack(side="left", padx=(8, 0))
+        self.cancel_button = ttk.Button(
+            actions,
+            text="取消导出",
+            style="Secondary.TButton",
+            command=self.cancel_export,
+            state="disabled",
+        )
+        self.cancel_button.pack(side="left", padx=(8, 0))
+
+        self.progress = ttk.Progressbar(
+            actions, mode="determinate", style="Modern.Horizontal.TProgressbar"
+        )
+        self.progress.pack(side="left", fill="x", expand=True, padx=(16, 10))
+        ttk.Label(
+            actions, textvariable=self.progress_text_var, style="Muted.TLabel", width=8, anchor="e"
+        ).pack(side="right")
+
+        # ==============================================================
+        # 4. 中部主内容区（顶部添加卡片 + 可拖动分栏：任务卡片 / 日志卡片）
+        # ==============================================================
+        body = ttk.Frame(self.root, style="App.TFrame", padding=(14, 10, 14, 10))
+        body.pack(side="top", fill="both", expand=True)
+
+        # 添加台区卡片
+        add_border, add_card = _make_card(body, padding=(14, 10))
+        add_border.pack(side="top", fill="x", pady=(0, 10))
+
+        add_title_row = ttk.Frame(add_card, style="Card.TFrame")
+        add_title_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(add_title_row, text="添加台区", style="SectionTitle.TLabel").pack(side="left")
+        ttk.Label(
+            add_title_row,
+            text="回车添加；支持逗号/空格分隔，或直接粘贴 Excel 多行编号",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(10, 0))
+
+        add_row = ttk.Frame(add_card, style="Card.TFrame")
+        add_row.pack(fill="x")
         ttk.Label(add_row, text="供电单位").pack(side="left")
         self.station_combo = ttk.Combobox(
             add_row,
             textvariable=self.station_var,
             values=[name for _code, name in self.station_options],
             state="readonly",
-            width=20,
+            width=19,
         )
-        self.station_combo.pack(side="left", padx=(6, 4))
+        self.station_combo.pack(side="left", padx=(6, 6))
         self.station_combo.bind("<<ComboboxSelected>>", self.on_station_selected)
 
         self.station_manage_button = ttk.Button(
             add_row,
             text="管理…",
+            style="Tool.TButton",
             command=self.manage_stations,
-            width=6,
         )
-        self.station_manage_button.pack(side="left", padx=(0, 14))
+        self.station_manage_button.pack(side="left", padx=(0, 16))
 
         ttk.Label(add_row, text="台区编号").pack(side="left")
-        self.tg_entry = ttk.Entry(add_row, textvariable=self.tg_var, width=22)
+        self.tg_entry = ttk.Entry(add_row, textvariable=self.tg_var)
         self.tg_entry.pack(side="left", fill="x", expand=True, padx=(6, 8))
         self.tg_entry.bind("<Return>", lambda _e: self.add_task())
         self.tg_entry.bind("<<Paste>>", self._on_tg_entry_paste)
 
-        self.add_button = ttk.Button(add_row, text="添加", command=self.add_task)
+        self.add_button = ttk.Button(
+            add_row, text="添加", style="Primary.TButton", command=self.add_task
+        )
         self.add_button.pack(side="left")
 
         self.batch_button = ttk.Button(
             add_row,
             text="批量导入…",
+            style="Secondary.TButton",
             command=self.open_batch_import,
         )
-        self.batch_button.pack(side="left", padx=(6, 0))
+        self.batch_button.pack(side="left", padx=(8, 0))
 
-        self.settings_button = ttk.Button(add_row, text="系统配置…", command=self.open_settings)
-        self.settings_button.pack(side="right", padx=(10, 0))
+        # 中部可拖动分栏（上方任务表格卡片，下方运行记录卡片）
+        paned = ttk.PanedWindow(body, orient="vertical", style="App.TPanedwindow")
+        paned.pack(side="top", fill="both", expand=True)
 
-        # 2. 中部可拖动分栏（上方：任务列表 + 导出操作；下方：运行记录）
-        paned = ttk.PanedWindow(outer, orient="vertical")
-        paned.pack(fill="both", expand=True)
+        # --- 任务表格卡片 ---
+        task_border, task_card = _make_card(paned, padding=(12, 10))
+        paned.add(task_border, weight=3)
 
-        top_pane = ttk.Frame(paned)
-        bottom_pane = ttk.Frame(paned)
-        paned.add(top_pane, weight=3)
-        paned.add(bottom_pane, weight=1)
-
-        # 导出任务标题栏
-        task_header = ttk.Frame(top_pane)
-        task_header.pack(fill="x")
-        ttk.Label(task_header, text="导出任务", font=("Microsoft YaHei UI", 10, "bold")).pack(
-            side="left"
-        )
-        self.count_label = ttk.Label(task_header, text="共 0 个台区", foreground="#555555")
+        task_header = ttk.Frame(task_card, style="Card.TFrame")
+        task_header.pack(fill="x", pady=(0, 8))
+        ttk.Label(task_header, text="导出任务", style="SectionTitle.TLabel").pack(side="left")
+        self.count_label = ttk.Label(task_header, text="共 0 个台区", style="Muted.TLabel")
         self.count_label.pack(side="left", padx=(10, 0))
 
         self.clear_tasks_button = ttk.Button(
-            task_header, text="清空列表", command=self.clear_all_tasks
+            task_header, text="清空列表", style="Tool.TButton", command=self.clear_all_tasks
         )
         self.clear_tasks_button.pack(side="right")
-        self.delete_button = ttk.Button(task_header, text="删除所选", command=self.delete_task)
+        self.delete_button = ttk.Button(
+            task_header, text="删除所选", style="Tool.TButton", command=self.delete_task
+        )
         self.delete_button.pack(side="right", padx=(0, 6))
         self.refresh_button = ttk.Button(
-            task_header, text="刷新信息", command=self.refresh_tasks
+            task_header, text="刷新信息", style="Tool.TButton", command=self.refresh_tasks
         )
         self.refresh_button.pack(side="right", padx=(0, 6))
 
-        # 任务表格
-        table_frame = ttk.Frame(top_pane)
-        table_frame.pack(fill="both", expand=True, pady=(6, 8))
+        table_wrap = tk.Frame(
+            task_card,
+            background="#FFFFFF",
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+            bd=0,
+        )
+        table_wrap.pack(fill="both", expand=True)
+
         columns = ("org", "org_name", "tg", "tg_name", "user_count", "status")
         self.column_headings: dict[str, tuple[str, int, str]] = {
-            "org": ("供电单位编号", 112, "center"),
-            "org_name": ("供电单位名称", 145, "w"),
-            "tg": ("台区编号", 116, "center"),
-            "tg_name": ("台区名称", 210, "w"),
-            "user_count": ("用户数", 78, "center"),
-            "status": ("状态", 84, "center"),
+            "org": ("供电单位编号", 116, "center"),
+            "org_name": ("供电单位名称", 150, "w"),
+            "tg": ("台区编号", 122, "center"),
+            "tg_name": ("台区名称", 230, "w"),
+            "user_count": ("用户数", 80, "center"),
+            "status": ("状态", 86, "center"),
         }
         self.tasks = ttk.Treeview(
-            table_frame, columns=columns, show="headings", selectmode="extended"
+            table_wrap,
+            columns=columns,
+            show="headings",
+            selectmode="extended",
+            style="Modern.Treeview",
+            height=5,
         )
         for column, (label, width, anchor) in self.column_headings.items():
             self.tasks.heading(
                 column,
                 text=label,
+                anchor=anchor,
                 command=lambda col=column: self.sort_by_column(col),
             )
             self.tasks.column(
                 column,
                 width=width,
-                minwidth=65,
+                minwidth=68,
                 anchor=anchor,
                 stretch=column in ("org_name", "tg_name"),
             )
 
-        # 斑马纹与状态配色（状态 tag 在后配置以覆盖文字颜色）
-        self.tasks.tag_configure("even", background="#ffffff")
-        self.tasks.tag_configure("odd", background="#f7f9fc")
-        self.tasks.tag_configure("status_pending", foreground="#222222")
-        self.tasks.tag_configure("status_running", foreground="#0969da")
-        self.tasks.tag_configure("status_success", foreground="#1a7f37")
-        self.tasks.tag_configure("status_failed", foreground="#cf222e")
-        self.tasks.tag_configure("status_cancelled", foreground="#6e7781")
+        self.tasks.tag_configure("even", background="#FFFFFF")
+        self.tasks.tag_configure("odd", background="#F8FAFC")
+        self.tasks.tag_configure("status_pending", foreground=PALETTE["text"])
+        self.tasks.tag_configure("status_running", foreground=PALETTE["running"])
+        self.tasks.tag_configure("status_success", foreground=PALETTE["success"])
+        self.tasks.tag_configure("status_failed", foreground=PALETTE["error"])
+        self.tasks.tag_configure("status_cancelled", foreground=PALETTE["text_muted"])
 
         self.tasks.bind("<Delete>", lambda _e: self.delete_task())
         self.tasks.bind("<Control-a>", self._select_all_tasks)
@@ -282,7 +698,7 @@ class ExportApp:
         self.tasks.bind("<<TreeviewSelect>>", self._on_selection_changed)
         self.tasks.bind("<Button-3>", self._show_context_menu)
 
-        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tasks.yview)
+        scrollbar = ttk.Scrollbar(table_wrap, orient="vertical", command=self.tasks.yview)
         self.tasks.configure(yscrollcommand=scrollbar.set)
         self.tasks.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
@@ -293,113 +709,63 @@ class ExportApp:
         self.context_menu.add_command(label="刷新所选台区信息", command=self.refresh_tasks)
         self.context_menu.add_separator()
         self.context_menu.add_command(
-            label="复制台区编号 (Ctrl+C)", command=lambda: self._copy_selected_column(2, "台区编号")
+            label="复制台区编号 (Ctrl+C)",
+            command=lambda: self._copy_selected_column(2, "台区编号"),
         )
         self.context_menu.add_command(
-            label="复制台区名称", command=lambda: self._copy_selected_column(3, "台区名称")
+            label="复制台区名称",
+            command=lambda: self._copy_selected_column(3, "台区名称"),
         )
         self.context_menu.add_separator()
         self.context_menu.add_command(label="删除所选 (Del)", command=self.delete_task)
         self.context_menu.add_command(label="全选 (Ctrl+A)", command=self._select_all_tasks)
 
-        # 导出目录快捷栏
-        output_bar = ttk.Frame(top_pane)
-        output_bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(output_bar, text="导出目录").pack(side="left")
-        self.output_entry = ttk.Entry(
-            output_bar, textvariable=self.output_var, state="readonly"
-        )
-        self.output_entry.pack(side="left", fill="x", expand=True, padx=(8, 6))
-        self.change_folder_button = ttk.Button(
-            output_bar, text="更改…", command=self.choose_output_folder, width=7
-        )
-        self.change_folder_button.pack(side="left")
-        self.open_folder_button = ttk.Button(
-            output_bar, text="打开文件夹", command=self.open_output_folder
-        )
-        self.open_folder_button.pack(side="left", padx=(6, 0))
+        # --- 运行记录卡片（紧凑单行标题栏，不再浪费空间） ---
+        log_border, log_card = _make_card(paned, padding=(12, 8))
+        paned.add(log_border, weight=1)
 
-        # 导出操作与进度条
-        actions = ttk.Frame(top_pane)
-        actions.pack(fill="x", pady=(0, 8))
-        self.start_button = ttk.Button(
-            actions, text="开始导出", style="Accent.TButton", command=self.start_export
-        )
-        self.start_button.pack(side="left")
-        self.export_selected_button = ttk.Button(
-            actions,
-            text="仅导出所选",
-            command=self.start_export_selected,
-            state="disabled",
-        )
-        self.export_selected_button.pack(side="left", padx=(6, 0))
-        self.retry_failed_button = ttk.Button(
-            actions,
-            text="重试失败项",
-            command=self.retry_failed_tasks,
-            state="disabled",
-        )
-        self.retry_failed_button.pack(side="left", padx=(6, 0))
-        self.cancel_button = ttk.Button(
-            actions, text="取消导出", command=self.cancel_export, state="disabled"
-        )
-        self.cancel_button.pack(side="left", padx=(6, 0))
-
-        self.progress = ttk.Progressbar(actions, mode="determinate")
-        self.progress.pack(side="left", fill="x", expand=True, padx=(14, 8))
-        ttk.Label(
-            actions, textvariable=self.progress_text_var, width=9, anchor="e"
+        log_header = ttk.Frame(log_card, style="Card.TFrame")
+        log_header.pack(fill="x", pady=(0, 6))
+        ttk.Label(log_header, text="运行记录", style="SectionTitle.TLabel").pack(side="left")
+        ttk.Button(
+            log_header, text="清空", style="Tool.TButton", command=self.clear_log
         ).pack(side="right")
+        ttk.Button(
+            log_header, text="复制日志", style="Tool.TButton", command=self.copy_log
+        ).pack(side="right", padx=(0, 6))
 
-        # 3. 运行记录（底部可拖动面板）
-        log_frame = ttk.LabelFrame(bottom_pane, text="运行记录", padding=(8, 6))
-        log_frame.pack(fill="both", expand=True)
-        log_top = ttk.Frame(log_frame)
-        log_top.pack(fill="x", pady=(0, 4))
-        ttk.Button(log_top, text="清空记录", command=self.clear_log).pack(side="right")
-        ttk.Button(log_top, text="复制日志", command=self.copy_log).pack(
-            side="right", padx=(0, 6)
+        log_wrap = tk.Frame(
+            log_card,
+            background=PALETTE["surface_alt"],
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+            bd=0,
         )
+        log_wrap.pack(fill="both", expand=True)
 
-        log_body = ttk.Frame(log_frame)
-        log_body.pack(fill="both", expand=True)
         self.log_text = tk.Text(
-            log_body,
-            height=7,
+            log_wrap,
+            height=3,
             wrap="word",
             state="disabled",
             font=("Consolas", 9),
-            background="#fbfcfe",
+            background=PALETTE["surface_alt"],
+            foreground=PALETTE["text"],
             relief="flat",
-            borderwidth=1,
+            borderwidth=0,
+            padx=8,
+            pady=6,
         )
-        self.log_text.tag_configure("timestamp", foreground="#6e7781")
-        self.log_text.tag_configure("info", foreground="#1f2328")
-        self.log_text.tag_configure("success", foreground="#1a7f37")
-        self.log_text.tag_configure("warn", foreground="#9a6700")
-        self.log_text.tag_configure("error", foreground="#cf222e")
+        self.log_text.tag_configure("timestamp", foreground=PALETTE["text_muted"])
+        self.log_text.tag_configure("info", foreground=PALETTE["text"])
+        self.log_text.tag_configure("success", foreground=PALETTE["success"])
+        self.log_text.tag_configure("warn", foreground=PALETTE["warn"])
+        self.log_text.tag_configure("error", foreground=PALETTE["error"])
 
-        log_scroll = ttk.Scrollbar(log_body, orient="vertical", command=self.log_text.yview)
+        log_scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=log_scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
-
-        # 4. 底部独立状态栏（不截断长文案）
-        ttk.Separator(self.root, orient="horizontal").pack(fill="x")
-        status_bar = ttk.Frame(self.root, padding=(14, 4))
-        status_bar.pack(fill="x")
-        ttk.Label(
-            status_bar, textvariable=self.status_var, style="Status.TLabel", anchor="w"
-        ).pack(side="left", fill="x", expand=True)
-        self.db_status_label = ttk.Label(
-            status_bar,
-            text="",
-            foreground="#0969da",
-            cursor="hand2",
-            anchor="e",
-        )
-        self.db_status_label.pack(side="right", padx=(12, 0))
-        self.db_status_label.bind("<Button-1>", lambda _e: self.open_settings())
 
     # ------------------------------------------------------------------
     # 日志与线程安全 UI 调度
@@ -535,9 +901,17 @@ class ExportApp:
         port = str(db.get("port", "")).strip()
         if host:
             addr = f"{host}:{port}" if port else host
-            self.db_status_label.configure(text=f"数据库：{addr}", foreground="#1a7f37")
+            self.db_status_label.configure(
+                text=f"● 数据库：{addr}",
+                foreground=PALETTE["success"],
+                background=PALETTE["success_bg"],
+            )
         else:
-            self.db_status_label.configure(text="数据库：未配置（点击配置）", foreground="#cf222e")
+            self.db_status_label.configure(
+                text="● 未配置数据库（点击配置）",
+                foreground=PALETTE["error"],
+                background=PALETTE["error_bg"],
+            )
 
     def _sync_action_states(self) -> None:
         if self.busy:
@@ -569,7 +943,7 @@ class ExportApp:
     def _copy_selected_column(self, col_index: int, label: str) -> None:
         selected = self.tasks.selection()
         if not selected:
-            self.status_var.set(f"请先选择要复制的台区")
+            self.status_var.set("请先选择要复制的台区")
             return
         lines = [str(self.tasks.item(item, "values")[col_index]) for item in selected]
         self.root.clipboard_clear()
@@ -622,9 +996,9 @@ class ExportApp:
             self.tasks.move(item, "", index)
         self._reapply_row_tags()
 
-        for col, (label, _width, _anchor) in self.column_headings.items():
+        for col, (label, _width, anchor) in self.column_headings.items():
             suffix = (" ▼" if descending else " ▲") if col == column else ""
-            self.tasks.heading(col, text=label + suffix)
+            self.tasks.heading(col, text=label + suffix, anchor=anchor)
 
     def persist_tasks(self) -> None:
         self.settings["tasks"] = self.tasks_list()
@@ -776,7 +1150,9 @@ class ExportApp:
                     self.log(f"数据库中未查到台区 {tg_code}（{name}），未添加。", level="warn")
                     continue
                 tg_name, user_count = rec
-                last_item = self._insert_task_row(code, name, tg_code, tg_name, user_count, "pending")
+                last_item = self._insert_task_row(
+                    code, name, tg_code, tg_name, user_count, "pending"
+                )
                 added += 1
                 last_added = (tg_name, user_count)
                 self.log(
@@ -813,16 +1189,17 @@ class ExportApp:
             return
         dialog = tk.Toplevel(self.root)
         dialog.title("批量导入台区编号")
+        dialog.configure(background=PALETTE["bg"])
         dialog.transient(self.root)
-        dialog.geometry("500x420")
-        dialog.minsize(440, 360)
+        dialog.geometry("520x440")
+        dialog.minsize(460, 380)
 
-        frame = ttk.Frame(dialog, padding=14)
+        frame = ttk.Frame(dialog, style="Dialog.TFrame", padding=16)
         frame.pack(fill="both", expand=True)
 
-        top = ttk.Frame(frame)
+        top = ttk.Frame(frame, style="Dialog.TFrame")
         top.pack(fill="x", pady=(0, 8))
-        ttk.Label(top, text="所属供电单位").pack(side="left")
+        ttk.Label(top, text="所属供电单位", style="Dialog.TLabel").pack(side="left")
         station_var = tk.StringVar(value=self.station_var.get())
         combo = ttk.Combobox(
             top,
@@ -836,13 +1213,29 @@ class ExportApp:
         ttk.Label(
             frame,
             text="可直接从 Excel 粘贴一列台区编号（支持换行、逗号、分号、空格分隔）：",
-            foreground="#555555",
+            style="DialogMuted.TLabel",
         ).pack(anchor="w", pady=(0, 6))
 
-        text_frame = ttk.Frame(frame)
-        text_frame.pack(fill="both", expand=True)
-        text_box = tk.Text(text_frame, wrap="word", font=("Consolas", 10))
-        scroll = ttk.Scrollbar(text_frame, orient="vertical", command=text_box.yview)
+        text_wrap = tk.Frame(
+            frame,
+            background="#FFFFFF",
+            highlightbackground=PALETTE["border_strong"],
+            highlightthickness=1,
+            bd=0,
+        )
+        text_wrap.pack(fill="both", expand=True)
+        text_box = tk.Text(
+            text_wrap,
+            wrap="word",
+            font=("Consolas", 10),
+            background="#FFFFFF",
+            foreground=PALETTE["text"],
+            relief="flat",
+            borderwidth=0,
+            padx=8,
+            pady=6,
+        )
+        scroll = ttk.Scrollbar(text_wrap, orient="vertical", command=text_box.yview)
         text_box.configure(yscrollcommand=scroll.set)
         text_box.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
@@ -891,22 +1284,27 @@ class ExportApp:
                 self.on_station_selected()
             self._add_tg_codes(chosen_station, raw, clear_entry=False)
 
-        footer = ttk.Frame(frame)
+        footer = ttk.Frame(frame, style="Dialog.TFrame")
         footer.pack(fill="x", pady=(10, 0))
-        ttk.Label(footer, textvariable=count_var, foreground="#555555").pack(side="left")
+        ttk.Label(footer, textvariable=count_var, style="DialogMuted.TLabel").pack(side="left")
 
-        btns = ttk.Frame(frame)
-        btns.pack(fill="x", pady=(8, 0))
-        ttk.Button(btns, text="从文件导入…", command=load_from_file).pack(side="left")
+        btns = ttk.Frame(frame, style="Dialog.TFrame")
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="从文件导入…", style="Secondary.TButton", command=load_from_file).pack(
+            side="left"
+        )
         ttk.Button(
             btns,
             text="清空",
+            style="Secondary.TButton",
             command=lambda: (text_box.delete("1.0", "end"), update_parsed_count()),
-        ).pack(side="left", padx=(6, 0))
-        ttk.Button(btns, text="验证并添加", style="Accent.TButton", command=submit).pack(
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="验证并添加", style="Primary.TButton", command=submit).pack(
             side="right"
         )
-        ttk.Button(btns, text="取消", command=dialog.destroy).pack(side="right", padx=(0, 6))
+        ttk.Button(btns, text="取消", style="Secondary.TButton", command=dialog.destroy).pack(
+            side="right", padx=(0, 8)
+        )
 
         dialog.bind("<Escape>", lambda _e: dialog.destroy())
         center_window(dialog, self.root)
@@ -1001,28 +1399,41 @@ class ExportApp:
             return
         dialog = tk.Toplevel(self.root)
         dialog.title("供电单位管理")
+        dialog.configure(background=PALETTE["bg"])
         dialog.transient(self.root)
-        dialog.geometry("580x500")
-        dialog.minsize(540, 460)
+        dialog.geometry("600x520")
+        dialog.minsize(560, 480)
 
-        frame = ttk.Frame(dialog, padding=14)
+        frame = ttk.Frame(dialog, style="Dialog.TFrame", padding=16)
         frame.pack(fill="both", expand=True)
 
         ttk.Label(
             frame,
             text="提示：双击列表中的供电单位可直接编辑名称或编号。",
-            foreground="#555555",
-        ).pack(anchor="w", pady=(0, 6))
+            style="DialogMuted.TLabel",
+        ).pack(anchor="w", pady=(0, 8))
 
-        table_frame = ttk.Frame(frame)
-        table_frame.pack(fill="both", expand=True)
+        table_wrap = tk.Frame(
+            frame,
+            background="#FFFFFF",
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+            bd=0,
+        )
+        table_wrap.pack(fill="both", expand=True)
 
-        tree = ttk.Treeview(table_frame, columns=("code", "name"), show="headings", height=9)
-        tree.heading("code", text="供电单位编号")
-        tree.heading("name", text="供电单位名称")
-        tree.column("code", width=150, anchor="center")
-        tree.column("name", width=300, anchor="w")
-        tree_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        tree = ttk.Treeview(
+            table_wrap,
+            columns=("code", "name"),
+            show="headings",
+            height=9,
+            style="Modern.Treeview",
+        )
+        tree.heading("code", text="供电单位编号", anchor="center")
+        tree.heading("name", text="供电单位名称", anchor="w")
+        tree.column("code", width=155, anchor="center")
+        tree.column("name", width=310, anchor="w")
+        tree_scroll = ttk.Scrollbar(table_wrap, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=tree_scroll.set)
         tree.pack(side="left", fill="both", expand=True)
         tree_scroll.pack(side="right", fill="y")
@@ -1036,20 +1447,24 @@ class ExportApp:
 
         reload_rows()
 
-        form = ttk.LabelFrame(frame, text="添加供电单位", padding=10)
-        form.pack(fill="x", pady=(10, 0))
+        form_border, form = _make_card(frame, padding=(12, 10))
+        form_border.pack(fill="x", pady=(12, 0))
+
+        form_title = ttk.Label(form, text="添加供电单位", style="SectionTitle.TLabel")
+        form_title.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
         code_var, name_var = tk.StringVar(), tk.StringVar()
-        ttk.Label(form, text="编号").grid(row=0, column=0, sticky="w")
+        ttk.Label(form, text="编号").grid(row=1, column=0, sticky="w")
         code_entry = ttk.Entry(form, textvariable=code_var, width=18)
-        code_entry.grid(row=0, column=1, padx=(6, 12))
-        ttk.Label(form, text="名称").grid(row=0, column=2, sticky="w")
+        code_entry.grid(row=1, column=1, padx=(6, 14))
+        ttk.Label(form, text="名称").grid(row=1, column=2, sticky="w")
         name_entry = ttk.Entry(form, textvariable=name_var, width=24)
-        name_entry.grid(row=0, column=3, padx=(6, 0), sticky="ew")
+        name_entry.grid(row=1, column=3, padx=(6, 0), sticky="ew")
         form.columnconfigure(3, weight=1)
 
         def reset_form() -> None:
             editing_original_code[0] = None
-            form.configure(text="添加供电单位")
+            form_title.configure(text="添加供电单位")
             submit_btn.configure(text="添加单位")
             cancel_edit_btn.pack_forget()
             code_var.set("")
@@ -1064,13 +1479,15 @@ class ExportApp:
             editing_original_code[0] = str(code)
             code_var.set(str(code))
             name_var.set(str(name))
-            form.configure(text=f"编辑供电单位（原编号：{code}）")
+            form_title.configure(text=f"编辑供电单位（原编号：{code}）")
             submit_btn.configure(text="保存修改")
             cancel_edit_btn.pack(side="left", padx=(6, 0))
             name_entry.focus_set()
             name_entry.select_range(0, "end")
 
-        def sync_station_changes(old_code: str | None = None, new_code: str = "", new_name: str = "") -> None:
+        def sync_station_changes(
+            old_code: str | None = None, new_code: str = "", new_name: str = ""
+        ) -> None:
             self.station_name_by_code = {code: name for code, name in self.station_options}
             self.station_combo.configure(
                 values=[station_name for _code, station_name in self.station_options]
@@ -1144,14 +1561,24 @@ class ExportApp:
                 reset_form()
             sync_station_changes()
 
-        controls = ttk.Frame(frame)
-        controls.pack(fill="x", pady=(10, 0))
-        ttk.Button(controls, text="编辑所选", command=start_edit).pack(side="left")
-        ttk.Button(controls, text="删除所选", command=delete_station).pack(side="left", padx=(6, 0))
-        submit_btn = ttk.Button(controls, text="添加单位", command=save_or_add_station)
+        controls = ttk.Frame(frame, style="Dialog.TFrame")
+        controls.pack(fill="x", pady=(12, 0))
+        ttk.Button(controls, text="编辑所选", style="Secondary.TButton", command=start_edit).pack(
+            side="left"
+        )
+        ttk.Button(
+            controls, text="删除所选", style="Secondary.TButton", command=delete_station
+        ).pack(side="left", padx=(6, 0))
+        submit_btn = ttk.Button(
+            controls, text="添加单位", style="Primary.TButton", command=save_or_add_station
+        )
         submit_btn.pack(side="left", padx=(14, 0))
-        cancel_edit_btn = ttk.Button(controls, text="取消编辑", command=reset_form)
-        ttk.Button(controls, text="完成", command=dialog.destroy).pack(side="right")
+        cancel_edit_btn = ttk.Button(
+            controls, text="取消编辑", style="Secondary.TButton", command=reset_form
+        )
+        ttk.Button(controls, text="完成", style="Secondary.TButton", command=dialog.destroy).pack(
+            side="right"
+        )
 
         tree.bind("<Double-1>", start_edit)
         tree.bind("<Delete>", lambda _e: delete_station())
@@ -1243,10 +1670,15 @@ class ExportApp:
             return
         dialog = tk.Toplevel(self.root)
         dialog.title("系统配置")
+        dialog.configure(background=PALETTE["bg"])
         dialog.transient(self.root)
         dialog.resizable(False, False)
-        frame = ttk.Frame(dialog, padding=16)
-        frame.pack(fill="both", expand=True)
+
+        outer = ttk.Frame(dialog, style="Dialog.TFrame", padding=16)
+        outer.pack(fill="both", expand=True)
+
+        card_border, frame = _make_card(outer, padding=(16, 14))
+        card_border.pack(fill="both", expand=True)
 
         current = self.settings.get("db", {})
         fields = [
@@ -1283,16 +1715,17 @@ class ExportApp:
             for widget in secret_entries:
                 widget.configure(show=mask)
 
-        ttk.Checkbutton(
+        pw_check = ttk.Checkbutton(
             frame,
             text="显示数据库密码与压缩包密码",
             variable=show_pw_var,
             command=toggle_password_visibility,
-        ).grid(row=6, column=1, sticky="w", padx=(12, 0), pady=(0, 4))
+        )
+        pw_check.grid(row=6, column=1, sticky="w", padx=(12, 0), pady=(2, 6))
 
         ttk.Label(frame, text="导出文件夹").grid(row=7, column=0, sticky="w", pady=5)
         output_var = tk.StringVar(value=self.output_var.get())
-        output_row = ttk.Frame(frame)
+        output_row = ttk.Frame(frame, style="Card.TFrame")
         output_row.grid(row=7, column=1, sticky="ew", padx=(12, 0), pady=5)
         ttk.Entry(output_row, textvariable=output_var, width=28).pack(
             side="left", fill="x", expand=True
@@ -1306,20 +1739,24 @@ class ExportApp:
             if chosen:
                 output_var.set(chosen)
 
-        ttk.Button(output_row, text="浏览…", command=browse_output).pack(side="left", padx=(8, 0))
+        ttk.Button(output_row, text="浏览…", style="Tool.TButton", command=browse_output).pack(
+            side="left", padx=(8, 0)
+        )
         ttk.Label(
             frame,
             text="连接信息保存在当前 Windows 用户下，并由系统 DPAPI 加密。",
-            foreground="#555555",
+            style="Muted.TLabel",
         ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=9, column=0, columnspan=2, sticky="e", pady=(16, 0))
-        test_button = ttk.Button(buttons, text="测试连接")
-        test_button.pack(side="left", padx=(0, 8))
-        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="left", padx=(0, 8))
-        save_button = ttk.Button(buttons, text="保存", style="Accent.TButton")
-        save_button.pack(side="left")
+        buttons = ttk.Frame(outer, style="Dialog.TFrame")
+        buttons.pack(fill="x", pady=(14, 0))
+        test_button = ttk.Button(buttons, text="测试连接", style="Secondary.TButton")
+        test_button.pack(side="left")
+        save_button = ttk.Button(buttons, text="保存配置", style="Primary.TButton")
+        save_button.pack(side="right")
+        ttk.Button(buttons, text="取消", style="Secondary.TButton", command=dialog.destroy).pack(
+            side="right", padx=(0, 8)
+        )
 
         def collect_db() -> dict[str, Any]:
             result: dict[str, Any] = {key: var.get().strip() for key, var in vars_by_key.items()}
@@ -1395,7 +1832,6 @@ class ExportApp:
         center_window(dialog, self.root)
         dialog.grab_set()
 
-        # 自动聚焦第一个未填项
         for key in ("host", "port", "database", "user", "password"):
             if not vars_by_key[key].get().strip():
                 entries_by_key[key].focus_set()

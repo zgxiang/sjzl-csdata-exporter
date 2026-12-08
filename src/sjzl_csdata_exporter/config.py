@@ -200,16 +200,16 @@ def normalize_tasks(
             code = str(task.get("org", "")).strip()
             name = str(task.get("org_name") or station_name_by_code.get(code, code)).strip()
             tg = str(task.get("tg", "")).strip()
-            tg_name = str(task.get("tg_name") or "请重新添加")
+            tg_name = str(task.get("tg_name") or "待刷新")
             user_count = str(task.get("user_count", "-"))
-            if tg_name == "待查询":
-                tg_name = "请重新添加"
+            if tg_name in ("待查询", "请重新添加"):
+                tg_name = "待刷新"
             if user_count == "待查询":
                 user_count = "-"
         elif isinstance(task, (list, tuple)) and len(task) >= 2:
             code, tg = str(task[0]).strip(), str(task[1]).strip()
             name = station_name_by_code.get(code, code)
-            tg_name, user_count = "请重新添加", "-"
+            tg_name, user_count = "待刷新", "-"
         else:
             continue
         if code and tg:
