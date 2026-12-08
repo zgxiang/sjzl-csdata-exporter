@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sjzl-csdata-exporter"
+version = "1.0.0"
+description = "数据治理采集数据导出工具（按供电单位与台区编号从数据库导出 AES-256 加密压缩包）"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg2-binary>=2.9.11",
+    "pyzipper>=0.3.6",
+]
+
+[project.gui-scripts]
+sjzl-csdata-exporter = "sjzl_csdata_exporter.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
