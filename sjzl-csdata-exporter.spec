@@ -8,7 +8,7 @@ a = Analysis(
     [str(ROOT / "main.py")],
     pathex=[str(ROOT / "src")],
     binaries=[],
-    datas=[],
+    datas=[(str(ROOT / "assets" / "app.ico"), "assets")],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -38,4 +38,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(ROOT / "assets" / "app.ico"),
 )

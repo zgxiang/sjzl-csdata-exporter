@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -65,11 +66,38 @@ def _infer_log_level(message: str) -> str:
     return "info"
 
 
+def _resolve_icon_path() -> Path | None:
+    """定位应用图标（兼容 PyInstaller 打包运行与源码运行）。"""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "app.ico")
+    candidates.append(Path(__file__).resolve().parents[2] / "assets" / "app.ico")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _apply_app_icon(root: tk.Tk) -> None:
+    icon_path = _resolve_icon_path()
+    if not icon_path:
+        return
+    try:
+        root.iconbitmap(default=str(icon_path))
+    except tk.TclError:
+        try:
+            root.iconbitmap(str(icon_path))
+        except tk.TclError:
+            pass
+
+
 class ExportApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(APP_NAME)
         self.root.minsize(780, 580)
+        _apply_app_icon(self.root)
 
         self.settings: dict[str, Any] = load_settings()
         self.busy = False
