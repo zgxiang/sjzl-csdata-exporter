@@ -73,15 +73,16 @@ def test_db_connection(db: dict[str, Any], timeout: int = 10) -> None:
             conn.close()
 
 
-def query_tg_summaries(
+def query_tg_summaries_batch(
     db: dict[str, Any],
-    org: str,
-    tg_codes: list[str],
+    org_tg_pairs: list[tuple[str, str]],
     connect_timeout: int = 8,
     statement_timeout_ms: int = 10000,
-) -> dict[str, tuple[str, int] | None]:
-    """复用单次连接批量校验台区编号，返回 {tg_code: (tg_name, user_count) | None}。"""
-    results: dict[str, tuple[str, int] | None] = {}
+) -> dict[tuple[str, str], tuple[str, int] | None]:
+    """复用单次连接按 (org, tg) 批量查询台区名称与用户数。"""
+    results: dict[tuple[str, str], tuple[str, int] | None] = {}
+    if not org_tg_pairs:
+        return results
     conn = None
     try:
         conn = psycopg2.connect(
@@ -90,20 +91,37 @@ def query_tg_summaries(
             options=f"-c statement_timeout={statement_timeout_ms}",
         )
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            for tg in tg_codes:
+            for org, tg in org_tg_pairs:
                 cursor.execute(SQL_TQ, (org, tg))
                 tq_rows = cursor.fetchall()
                 if not tq_rows:
-                    results[tg] = None
+                    results[(org, tg)] = None
                     continue
                 cursor.execute(SQL_YH_COUNT, (org, tg))
                 user_count = int(cursor.fetchone()["userCount"])
                 tg_name = str(tq_rows[0].get("tgNm") or "未知台区").strip()
-                results[tg] = (tg_name, user_count)
+                results[(org, tg)] = (tg_name, user_count)
     finally:
         if conn:
             conn.close()
     return results
+
+
+def query_tg_summaries(
+    db: dict[str, Any],
+    org: str,
+    tg_codes: list[str],
+    connect_timeout: int = 8,
+    statement_timeout_ms: int = 10000,
+) -> dict[str, tuple[str, int] | None]:
+    """复用单次连接批量校验同一供电单位下的台区编号，返回 {tg_code: (tg_name, user_count) | None}。"""
+    batch = query_tg_summaries_batch(
+        db,
+        [(org, tg) for tg in tg_codes],
+        connect_timeout=connect_timeout,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+    return {tg: batch.get((org, tg)) for tg in tg_codes}
 
 
 def write_encrypted_archive(
@@ -145,9 +163,10 @@ def export_tasks(
     on_status: Callable[[str], None] | None = None,
     on_log: Callable[[str], None] | None = None,
     on_progress: Callable[[int], None] | None = None,
+    on_task_update: Callable[[dict[str, str], str, str | None, int | None], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> ExportSummary:
-    """按任务清单逐个导出台区数据压缩包，支持安全取消与错误脱敏。"""
+    """按任务清单逐个导出台区数据压缩包，支持安全取消、逐项状态回调与错误脱敏。"""
     secrets = [str(db.get("password", "")), zip_password]
     total = len(tasks)
     succeeded = 0
@@ -167,18 +186,31 @@ def export_tasks(
         if on_progress:
             on_progress(value)
 
+    def _task_update(
+        task: dict[str, str],
+        state: str,
+        tg_name: str | None = None,
+        user_count: int | None = None,
+    ) -> None:
+        if on_task_update:
+            on_task_update(task, state, tg_name, user_count)
+
+    processed = 0
     try:
         conn = psycopg2.connect(**db, connect_timeout=15)
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             for index, task in enumerate(tasks, start=1):
                 if cancel_event and cancel_event.is_set():
                     cancelled = True
+                    for remaining in tasks[index - 1 :]:
+                        _task_update(remaining, "cancelled")
                     _log(f"已取消后续导出（已完成 {index - 1}/{total}）。")
                     break
 
                 org, tg = task["org"], task["tg"]
                 org_name = task["org_name"]
-                _status(f"正在处理 {index}/{total}")
+                _status(f"正在处理 {index}/{total}：{task.get('tg_name') or tg}")
+                _task_update(task, "running")
                 _log(f"[{index}/{total}] 正在处理台区 {tg}（{org_name}，单位 {org}）")
                 try:
                     cursor.execute(SQL_TQ, (org, tg))
@@ -198,6 +230,7 @@ def export_tasks(
                         output_dir, folder_name, payload, zip_password
                     )
                     succeeded += 1
+                    _task_update(task, "success", tg_name, len(yh_list))
                     _log(f"导出成功：{archive_path.name}（用户数 {len(yh_list)}）")
                 except Exception as exc:
                     failed += 1
@@ -206,9 +239,13 @@ def export_tasks(
                     except Exception:
                         pass
                     detail = redact_error(exc, secrets)
+                    _task_update(task, "failed")
                     _log(f"导出失败（{tg}）：{detail}")
+                processed = index
                 _progress(index)
     except Exception as exc:
+        for remaining in tasks[processed:]:
+            _task_update(remaining, "failed")
         failed += total - (succeeded + failed)
         _log(f"任务未能完成：{redact_error(exc, secrets)}")
     finally:
