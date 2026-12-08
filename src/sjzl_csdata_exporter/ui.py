@@ -1995,4 +1995,10 @@ class ExportApp:
         if self.busy:
             messagebox.showinfo("任务进行中", "请等当前数据库操作完成后再关闭工具。", parent=self.root)
             return
+        if not messagebox.askyesno(
+            "确认退出",
+            f"确定要退出{APP_NAME}吗？",
+            parent=self.root,
+        ):
+            return
         self.root.destroy()
