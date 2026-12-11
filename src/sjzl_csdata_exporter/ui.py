@@ -1,4 +1,4 @@
-"""采集数据导出工具 Tkinter 图形界面（Fluent 浅色卡片风格）。"""
+"""采集数据导出工具 Tkinter 图形界面（Fluent 浅色卡片双标签页风格）。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any
+from typing import Any, Callable
 
 from .config import (
     APP_NAME,
+    DEFAULT_OLD_ORDER_ZIP_PREFIX,
     load_settings,
+    normalize_old_orders,
     normalize_stations,
     normalize_tasks,
     save_settings,
@@ -27,6 +29,11 @@ from .exporter import (
     query_tg_summaries_batch,
     redact_error,
     test_db_connection,
+)
+from .old_order_exporter import (
+    export_old_orders,
+    query_old_order_summaries,
+    test_mysql_connection,
 )
 
 # 配色方案（与 CS 导出图标青蓝主色协调的 Fluent 浅色主题）
@@ -87,9 +94,9 @@ def center_window(window: tk.Toplevel, parent: tk.Misc) -> None:
 def _infer_log_level(message: str) -> str:
     if any(token in message for token in ("失败", "错误", "未能完成", "无法保存", "异常")):
         return "error"
-    if any(token in message for token in ("未查到", "已存在", "取消", "尚未设置", "未找到")):
+    if any(token in message for token in ("未查到", "已存在", "取消", "尚未设置", "未找到", "跳过")):
         return "warn"
-    if any(token in message for token in ("导出成功", "已添加有效台区", "配置已保存", "已刷新")):
+    if any(token in message for token in ("导出成功", "已添加有效", "配置已保存", "已刷新")):
         return "success"
     return "info"
 
@@ -135,6 +142,37 @@ def _configure_styles(root: tk.Tk) -> None:
     style.configure("App.TPanedwindow", background=PALETTE["bg"])
     style.configure("Sash", sashthickness=8, gripcount=0)
 
+    # Notebook 标签页样式
+    style.configure(
+        "Modern.TNotebook",
+        background=PALETTE["bg"],
+        borderwidth=0,
+        tabmargins=(0, 0, 0, 6),
+    )
+    style.configure(
+        "Modern.TNotebook.Tab",
+        background=PALETTE["surface_alt"],
+        foreground=PALETTE["text_muted"],
+        bordercolor=PALETTE["border"],
+        padding=(18, 8),
+        font=("Microsoft YaHei UI", 9, "bold"),
+        focuscolor=PALETTE["bg"],
+    )
+    style.map(
+        "Modern.TNotebook.Tab",
+        background=[
+            ("selected", PALETTE["surface"]),
+            ("active", PALETTE["primary_soft"]),
+            ("disabled", PALETTE["surface_alt"]),
+        ],
+        foreground=[
+            ("selected", PALETTE["primary"]),
+            ("active", PALETTE["text"]),
+            ("disabled", PALETTE["disabled_fg"]),
+        ],
+        expand=[("selected", (0, 0, 0, 2))],
+    )
+
     # Label 样式
     style.configure(
         "TLabel",
@@ -173,10 +211,7 @@ def _configure_styles(root: tk.Tk) -> None:
         foreground=PALETTE["text"],
         font=("Microsoft YaHei UI", 9),
     )
-    style.configure(
-        "Dialog.TFrame",
-        background=PALETTE["bg"],
-    )
+    style.configure("Dialog.TFrame", background=PALETTE["bg"])
     style.configure(
         "Dialog.TLabel",
         background=PALETTE["bg"],
@@ -337,10 +372,7 @@ def _configure_styles(root: tk.Tk) -> None:
         padding=(8, 7),
         font=("Microsoft YaHei UI", 9, "bold"),
     )
-    style.map(
-        "Modern.Treeview.Heading",
-        background=[("active", PALETTE["btn_hover"])],
-    )
+    style.map("Modern.Treeview.Heading", background=[("active", PALETTE["btn_hover"])])
 
     # 进度条
     style.configure(
@@ -364,11 +396,12 @@ def _configure_styles(root: tk.Tk) -> None:
     )
     style.map("Vertical.TScrollbar", background=[("active", "#94A3B8")])
 
-    # 分隔线
     style.configure("TSeparator", background=PALETTE["border"])
 
 
-def _make_card(parent: tk.Misc, *, padding: tuple[int, int] | int = (12, 10)) -> tuple[tk.Frame, ttk.Frame]:
+def _make_card(
+    parent: tk.Misc, *, padding: tuple[int, int] | int = (12, 10)
+) -> tuple[tk.Frame, ttk.Frame]:
     """创建带 1px 柔和边框的白色卡片容器。"""
     border_frame = tk.Frame(
         parent,
@@ -386,7 +419,7 @@ class ExportApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(APP_NAME)
-        self.root.minsize(840, 620)
+        self.root.minsize(860, 640)
         _apply_app_icon(self.root)
         _configure_styles(self.root)
 
@@ -394,11 +427,20 @@ class ExportApp:
         self.busy = False
         self.cancel_event = threading.Event()
         self.ui_queue: queue.Queue[tuple[Any, tuple[Any, ...]]] = queue.Queue()
+
+        # 台区采集（PostgreSQL）状态
         self.sort_state: tuple[str | None, bool] = (None, False)
         self.row_status: dict[str, str] = {}
         self._active_export_total = 0
 
-        default_out = str(Path.home() / "Documents" / "采集数据导出")
+        # 旧工单导出（MySQL）状态
+        self.old_sort_state: tuple[str | None, bool] = (None, False)
+        self.old_row_status: dict[str, str] = {}
+        self._active_old_export_total = 0
+
+        default_tg_out = str(Path.home() / "Documents" / "采集数据导出")
+        default_old_out = str(Path.home() / "Documents" / "旧工单数据导出")
+
         self.station_options = normalize_stations(self.settings.get("stations"))
         self.station_name_by_code = {code: name for code, name in self.station_options}
 
@@ -409,9 +451,16 @@ class ExportApp:
 
         self.station_var = tk.StringVar(value=self.station_name_by_code.get(selected_code, ""))
         self.tg_var = tk.StringVar()
-        self.output_var = tk.StringVar(value=self.settings.get("output_dir", default_out))
-        self.status_var = tk.StringVar(value="就绪")
+        self.output_var = tk.StringVar(value=self.settings.get("output_dir", default_tg_out))
         self.progress_text_var = tk.StringVar(value="0 / 0")
+
+        self.old_order_var = tk.StringVar()
+        self.old_output_var = tk.StringVar(
+            value=self.settings.get("old_order_output_dir", default_old_out)
+        )
+        self.old_progress_text_var = tk.StringVar(value="0 / 0")
+
+        self.status_var = tk.StringVar(value="就绪")
 
         self._build_ui()
         center_on_screen(self.root, 1020, 760)
@@ -419,28 +468,54 @@ class ExportApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(50, self.process_ui_queue)
 
+        # 载入台区采集任务
         initial_tasks = normalize_tasks(self.settings.get("tasks"), self.station_name_by_code)
         for task in initial_tasks:
-            self._insert_task_row(
-                task["org"],
-                task["org_name"],
-                task["tg"],
-                task["tg_name"],
-                task["user_count"],
+            self._insert_tree_row(
+                self.tasks,
+                self.row_status,
+                (
+                    task["org"],
+                    task["org_name"],
+                    task["tg"],
+                    task["tg_name"],
+                    task["user_count"],
+                ),
                 "pending",
             )
-        self._reapply_row_tags()
+        self._reapply_tree_tags(self.tasks, self.row_status)
         self.update_count()
+
+        # 载入旧工单任务
+        initial_old_orders = normalize_old_orders(self.settings.get("old_orders"))
+        for order in initial_old_orders:
+            self._insert_tree_row(
+                self.old_orders,
+                self.old_row_status,
+                (
+                    order["order_id"],
+                    order["inner_trans_name"],
+                    order["inner_trans_id"],
+                    order["depart_name"],
+                    order["order_name"],
+                ),
+                "pending",
+            )
+        self._reapply_tree_tags(self.old_orders, self.old_row_status)
+        self.update_old_count()
+
         self.update_db_indicator()
         self._sync_action_states()
         self.log(f"已载入 {len(initial_tasks)} 个台区任务。")
+        self.old_log(f"已载入 {len(initial_old_orders)} 个旧工单任务。")
+
         if not self.settings.get("db", {}).get("host"):
             self.status_var.set("首次使用：请先点击右上角“系统配置”完成数据库连接设置")
-            self.root.after(400, self.open_settings)
+            self.root.after(400, lambda: self.open_settings(0))
 
     def _build_ui(self) -> None:
         # ==============================================================
-        # 1. 顶部固定应用标题栏（白色栏 + 底部细分割线）
+        # 1. 顶部固定应用标题栏
         # ==============================================================
         header_wrap = tk.Frame(self.root, background=PALETTE["surface"])
         header_wrap.pack(side="top", fill="x")
@@ -448,12 +523,13 @@ class ExportApp:
         header.pack(fill="x")
 
         ttk.Label(header, text=APP_NAME, style="AppTitle.TLabel").pack(side="left")
-        ttk.Label(header, text="CS 专用 · AES-256 加密导出", style="Badge.TLabel").pack(
-            side="left", padx=(10, 0)
-        )
+        ttk.Label(header, text="CS 专用", style="Badge.TLabel").pack(side="left", padx=(10, 0))
 
         self.settings_button = ttk.Button(
-            header, text="系统配置…", style="Secondary.TButton", command=self.open_settings
+            header,
+            text="系统配置…",
+            style="Secondary.TButton",
+            command=lambda: self.open_settings(),
         )
         self.settings_button.pack(side="right")
 
@@ -490,13 +566,164 @@ class ExportApp:
         ).pack(side="right", padx=(12, 0))
 
         # ==============================================================
-        # 3. 中部主内容区（添加台区 + 可拖动分栏：上方[任务表格 + 导出操作区]，下方[运行记录]）
+        # 3. 中部双标签页主体
         # ==============================================================
         body = ttk.Frame(self.root, style="App.TFrame", padding=(14, 10, 14, 10))
         body.pack(side="top", fill="both", expand=True)
 
+        self.notebook = ttk.Notebook(body, style="Modern.TNotebook")
+        self.notebook.pack(fill="both", expand=True)
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.update_db_indicator())
+
+        self.tg_tab = ttk.Frame(self.notebook, style="App.TFrame")
+        self.old_tab = ttk.Frame(self.notebook, style="App.TFrame")
+        self.notebook.add(self.tg_tab, text="  台区采集导出  ")
+        self.notebook.add(self.old_tab, text="  旧工单导出  ")
+
+        self._build_tg_tab(self.tg_tab)
+        self._build_old_order_tab(self.old_tab)
+
+    def _build_export_dock(
+        self,
+        parent: tk.Misc,
+        *,
+        output_var: tk.StringVar,
+        progress_text_var: tk.StringVar,
+        on_choose_folder: Callable[[], None],
+        on_open_folder: Callable[[], None],
+        on_start: Callable[[], None],
+        on_start_selected: Callable[[], None],
+        on_retry_failed: Callable[[], None],
+        on_cancel: Callable[[], None],
+    ) -> dict[str, Any]:
+        """构建固定在任务区底部的导出目录与操作进度卡片。"""
+        dock_border, dock = _make_card(parent, padding=(14, 10))
+        dock_border.pack(side="bottom", fill="x", pady=(10, 0))
+
+        output_bar = ttk.Frame(dock, style="Card.TFrame")
+        output_bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(output_bar, text="导出目录").pack(side="left")
+        output_entry = ttk.Entry(output_bar, textvariable=output_var, state="readonly")
+        output_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        change_btn = ttk.Button(
+            output_bar, text="更改…", style="Tool.TButton", command=on_choose_folder
+        )
+        change_btn.pack(side="left")
+        open_btn = ttk.Button(
+            output_bar, text="打开文件夹", style="Tool.TButton", command=on_open_folder
+        )
+        open_btn.pack(side="left", padx=(6, 0))
+
+        actions = ttk.Frame(dock, style="Card.TFrame")
+        actions.pack(fill="x")
+        start_btn = ttk.Button(
+            actions, text="开始导出", style="Primary.TButton", command=on_start
+        )
+        start_btn.pack(side="left")
+        export_sel_btn = ttk.Button(
+            actions,
+            text="仅导出所选",
+            style="Secondary.TButton",
+            command=on_start_selected,
+            state="disabled",
+        )
+        export_sel_btn.pack(side="left", padx=(8, 0))
+        retry_btn = ttk.Button(
+            actions,
+            text="重试失败项",
+            style="Secondary.TButton",
+            command=on_retry_failed,
+            state="disabled",
+        )
+        retry_btn.pack(side="left", padx=(8, 0))
+        cancel_btn = ttk.Button(
+            actions,
+            text="取消导出",
+            style="Secondary.TButton",
+            command=on_cancel,
+            state="disabled",
+        )
+        cancel_btn.pack(side="left", padx=(8, 0))
+
+        progress = ttk.Progressbar(
+            actions, mode="determinate", style="Modern.Horizontal.TProgressbar"
+        )
+        progress.pack(side="left", fill="x", expand=True, padx=(16, 10))
+        ttk.Label(
+            actions, textvariable=progress_text_var, style="Muted.TLabel", width=8, anchor="e"
+        ).pack(side="right")
+
+        return {
+            "output_entry": output_entry,
+            "change_btn": change_btn,
+            "open_btn": open_btn,
+            "start_btn": start_btn,
+            "export_selected_btn": export_sel_btn,
+            "retry_failed_btn": retry_btn,
+            "cancel_btn": cancel_btn,
+            "progress": progress,
+        }
+
+    def _build_log_card(self, paned: ttk.PanedWindow) -> tk.Text:
+        """构建置于底部的运行记录卡片并返回 Text 控件。"""
+        log_border, log_card = _make_card(paned, padding=(12, 8))
+        paned.add(log_border, weight=1)
+
+        log_header = ttk.Frame(log_card, style="Card.TFrame")
+        log_header.pack(fill="x", pady=(0, 6))
+        ttk.Label(log_header, text="运行记录", style="SectionTitle.TLabel").pack(side="left")
+
+        log_wrap = tk.Frame(
+            log_card,
+            background=PALETTE["surface_alt"],
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+            bd=0,
+        )
+        log_wrap.pack(fill="both", expand=True)
+
+        text_widget = tk.Text(
+            log_wrap,
+            height=3,
+            wrap="word",
+            state="disabled",
+            font=("Consolas", 9),
+            background=PALETTE["surface_alt"],
+            foreground=PALETTE["text"],
+            relief="flat",
+            borderwidth=0,
+            padx=8,
+            pady=6,
+        )
+        text_widget.tag_configure("timestamp", foreground=PALETTE["text_muted"])
+        text_widget.tag_configure("info", foreground=PALETTE["text"])
+        text_widget.tag_configure("success", foreground=PALETTE["success"])
+        text_widget.tag_configure("warn", foreground=PALETTE["warn"])
+        text_widget.tag_configure("error", foreground=PALETTE["error"])
+
+        log_scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=text_widget.yview)
+        text_widget.configure(yscrollcommand=log_scroll.set)
+        text_widget.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+
+        ttk.Button(
+            log_header,
+            text="清空",
+            style="Tool.TButton",
+            command=lambda: self._clear_log_widget(text_widget),
+        ).pack(side="right")
+        ttk.Button(
+            log_header,
+            text="复制日志",
+            style="Tool.TButton",
+            command=lambda: self._copy_log_widget(text_widget),
+        ).pack(side="right", padx=(0, 6))
+
+        return text_widget
+
+    def _build_tg_tab(self, tab: ttk.Frame) -> None:
         # 添加台区卡片
-        add_border, add_card = _make_card(body, padding=(14, 10))
+        add_border, add_card = _make_card(tab, padding=(14, 10))
         add_border.pack(side="top", fill="x", pady=(0, 10))
 
         add_title_row = ttk.Frame(add_card, style="Card.TFrame")
@@ -504,7 +731,7 @@ class ExportApp:
         ttk.Label(add_title_row, text="添加台区", style="SectionTitle.TLabel").pack(side="left")
         ttk.Label(
             add_title_row,
-            text="回车添加；支持逗号/空格分隔，或直接粘贴 Excel 多行编号",
+            text="回车添加；支持逗号/空格分隔，或直接粘贴 Excel 多行编号（AES-256 加密压缩包）",
             style="Muted.TLabel",
         ).pack(side="left", padx=(10, 0))
 
@@ -522,10 +749,7 @@ class ExportApp:
         self.station_combo.bind("<<ComboboxSelected>>", self.on_station_selected)
 
         self.station_manage_button = ttk.Button(
-            add_row,
-            text="管理…",
-            style="Tool.TButton",
-            command=self.manage_stations,
+            add_row, text="管理…", style="Tool.TButton", command=self.manage_stations
         )
         self.station_manage_button.pack(side="left", padx=(0, 16))
 
@@ -533,7 +757,10 @@ class ExportApp:
         self.tg_entry = ttk.Entry(add_row, textvariable=self.tg_var)
         self.tg_entry.pack(side="left", fill="x", expand=True, padx=(6, 8))
         self.tg_entry.bind("<Return>", lambda _e: self.add_task())
-        self.tg_entry.bind("<<Paste>>", self._on_tg_entry_paste)
+        self.tg_entry.bind(
+            "<<Paste>>",
+            lambda _e: self._handle_multiline_paste(self.tg_entry, "台区编号"),
+        )
 
         self.add_button = ttk.Button(
             add_row, text="添加", style="Primary.TButton", command=self.add_task
@@ -541,80 +768,40 @@ class ExportApp:
         self.add_button.pack(side="left")
 
         self.batch_button = ttk.Button(
-            add_row,
-            text="批量导入…",
-            style="Secondary.TButton",
-            command=self.open_batch_import,
+            add_row, text="批量导入…", style="Secondary.TButton", command=self.open_batch_import
         )
         self.batch_button.pack(side="left", padx=(8, 0))
 
-        # 中部可拖动分栏（上方：任务表格 + 固定底部的导出操作卡片；下方：运行记录卡片）
-        paned = ttk.PanedWindow(body, orient="vertical", style="App.TPanedwindow")
+        # 中部可拖动分栏（上方：任务表格 + 固定导出操作卡片；下方：运行记录卡片）
+        paned = ttk.PanedWindow(tab, orient="vertical", style="App.TPanedwindow")
         paned.pack(side="top", fill="both", expand=True)
 
         top_pane = ttk.Frame(paned, style="App.TFrame")
         paned.add(top_pane, weight=3)
 
-        # 先 side="bottom" pack 导出操作卡片，确保无论表格多高都永不被挤压裁切
-        dock_border, dock = _make_card(top_pane, padding=(14, 10))
-        dock_border.pack(side="bottom", fill="x", pady=(10, 0))
+        dock_widgets = self._build_export_dock(
+            top_pane,
+            output_var=self.output_var,
+            progress_text_var=self.progress_text_var,
+            on_choose_folder=lambda: self._choose_folder(
+                self.output_var, "output_dir", self.log, "台区采集导出目录"
+            ),
+            on_open_folder=lambda: self.open_output_folder(self.output_var),
+            on_start=self.start_export,
+            on_start_selected=self.start_export_selected,
+            on_retry_failed=self.retry_failed_tasks,
+            on_cancel=self.cancel_export,
+        )
+        self.output_entry = dock_widgets["output_entry"]
+        self.change_folder_button = dock_widgets["change_btn"]
+        self.open_folder_button = dock_widgets["open_btn"]
+        self.start_button = dock_widgets["start_btn"]
+        self.export_selected_button = dock_widgets["export_selected_btn"]
+        self.retry_failed_button = dock_widgets["retry_failed_btn"]
+        self.cancel_button = dock_widgets["cancel_btn"]
+        self.progress = dock_widgets["progress"]
 
-        output_bar = ttk.Frame(dock, style="Card.TFrame")
-        output_bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(output_bar, text="导出目录").pack(side="left")
-        self.output_entry = ttk.Entry(
-            output_bar, textvariable=self.output_var, state="readonly"
-        )
-        self.output_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
-        self.change_folder_button = ttk.Button(
-            output_bar, text="更改…", style="Tool.TButton", command=self.choose_output_folder
-        )
-        self.change_folder_button.pack(side="left")
-        self.open_folder_button = ttk.Button(
-            output_bar, text="打开文件夹", style="Tool.TButton", command=self.open_output_folder
-        )
-        self.open_folder_button.pack(side="left", padx=(6, 0))
-
-        actions = ttk.Frame(dock, style="Card.TFrame")
-        actions.pack(fill="x")
-        self.start_button = ttk.Button(
-            actions, text="开始导出", style="Primary.TButton", command=self.start_export
-        )
-        self.start_button.pack(side="left")
-        self.export_selected_button = ttk.Button(
-            actions,
-            text="仅导出所选",
-            style="Secondary.TButton",
-            command=self.start_export_selected,
-            state="disabled",
-        )
-        self.export_selected_button.pack(side="left", padx=(8, 0))
-        self.retry_failed_button = ttk.Button(
-            actions,
-            text="重试失败项",
-            style="Secondary.TButton",
-            command=self.retry_failed_tasks,
-            state="disabled",
-        )
-        self.retry_failed_button.pack(side="left", padx=(8, 0))
-        self.cancel_button = ttk.Button(
-            actions,
-            text="取消导出",
-            style="Secondary.TButton",
-            command=self.cancel_export,
-            state="disabled",
-        )
-        self.cancel_button.pack(side="left", padx=(8, 0))
-
-        self.progress = ttk.Progressbar(
-            actions, mode="determinate", style="Modern.Horizontal.TProgressbar"
-        )
-        self.progress.pack(side="left", fill="x", expand=True, padx=(16, 10))
-        ttk.Label(
-            actions, textvariable=self.progress_text_var, style="Muted.TLabel", width=8, anchor="e"
-        ).pack(side="right")
-
-        # --- 任务表格卡片（占满 top_pane 剩余空间） ---
+        # 任务表格卡片
         task_border, task_card = _make_card(top_pane, padding=(12, 10))
         task_border.pack(side="top", fill="both", expand=True)
 
@@ -663,36 +850,27 @@ class ExportApp:
             style="Modern.Treeview",
             height=5,
         )
-        for column, (label, width, anchor) in self.column_headings.items():
-            self.tasks.heading(
-                column,
-                text=label,
-                anchor=anchor,
-                command=lambda col=column: self.sort_by_column(col),
-            )
-            self.tasks.column(
-                column,
-                width=width,
-                minwidth=68,
-                anchor=anchor,
-                stretch=column in ("org_name", "tg_name"),
-            )
-
-        self.tasks.tag_configure("even", background="#FFFFFF")
-        self.tasks.tag_configure("odd", background="#F8FAFC")
-        self.tasks.tag_configure("status_pending", foreground=PALETTE["text"])
-        self.tasks.tag_configure("status_running", foreground=PALETTE["running"])
-        self.tasks.tag_configure("status_success", foreground=PALETTE["success"])
-        self.tasks.tag_configure("status_failed", foreground=PALETTE["error"])
-        self.tasks.tag_configure("status_cancelled", foreground=PALETTE["text_muted"])
+        self._init_tree_columns(
+            self.tasks,
+            self.column_headings,
+            stretch_cols={"org_name", "tg_name"},
+            on_sort=self.sort_by_column,
+        )
+        self._configure_tree_tags(self.tasks)
 
         self.tasks.bind("<Delete>", lambda _e: self.delete_task())
-        self.tasks.bind("<Control-a>", self._select_all_tasks)
-        self.tasks.bind("<Control-A>", self._select_all_tasks)
-        self.tasks.bind("<Control-c>", self._copy_selected_tg_codes)
-        self.tasks.bind("<Control-C>", self._copy_selected_tg_codes)
+        self.tasks.bind("<Control-a>", lambda _e: self._select_all_in_tree(self.tasks, self.update_count))
+        self.tasks.bind("<Control-A>", lambda _e: self._select_all_in_tree(self.tasks, self.update_count))
+        self.tasks.bind(
+            "<Control-c>",
+            lambda _e: self._copy_tree_column(self.tasks, 2, "台区编号"),
+        )
+        self.tasks.bind(
+            "<Control-C>",
+            lambda _e: self._copy_tree_column(self.tasks, 2, "台区编号"),
+        )
         self.tasks.bind("<F5>", lambda _e: self.refresh_tasks())
-        self.tasks.bind("<<TreeviewSelect>>", self._on_selection_changed)
+        self.tasks.bind("<<TreeviewSelect>>", lambda _e: self._on_tree_selection_changed())
         self.tasks.bind("<Button-3>", self._show_context_menu)
 
         scrollbar = ttk.Scrollbar(table_wrap, orient="vertical", command=self.tasks.yview)
@@ -700,89 +878,345 @@ class ExportApp:
         self.tasks.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        # 右键菜单
         self.context_menu = tk.Menu(self.root, tearoff=0)
         self.context_menu.add_command(label="仅导出所选台区", command=self.start_export_selected)
         self.context_menu.add_command(label="刷新所选台区信息", command=self.refresh_tasks)
         self.context_menu.add_separator()
         self.context_menu.add_command(
             label="复制台区编号 (Ctrl+C)",
-            command=lambda: self._copy_selected_column(2, "台区编号"),
+            command=lambda: self._copy_tree_column(self.tasks, 2, "台区编号"),
         )
         self.context_menu.add_command(
             label="复制台区名称",
-            command=lambda: self._copy_selected_column(3, "台区名称"),
+            command=lambda: self._copy_tree_column(self.tasks, 3, "台区名称"),
         )
         self.context_menu.add_separator()
         self.context_menu.add_command(label="删除所选 (Del)", command=self.delete_task)
-        self.context_menu.add_command(label="全选 (Ctrl+A)", command=self._select_all_tasks)
+        self.context_menu.add_command(
+            label="全选 (Ctrl+A)",
+            command=lambda: self._select_all_in_tree(self.tasks, self.update_count),
+        )
 
-        # --- 运行记录卡片（紧凑单行标题栏，不再浪费空间） ---
-        log_border, log_card = _make_card(paned, padding=(12, 8))
-        paned.add(log_border, weight=1)
+        self.log_text = self._build_log_card(paned)
 
-        log_header = ttk.Frame(log_card, style="Card.TFrame")
-        log_header.pack(fill="x", pady=(0, 6))
-        ttk.Label(log_header, text="运行记录", style="SectionTitle.TLabel").pack(side="left")
-        ttk.Button(
-            log_header, text="清空", style="Tool.TButton", command=self.clear_log
-        ).pack(side="right")
-        ttk.Button(
-            log_header, text="复制日志", style="Tool.TButton", command=self.copy_log
-        ).pack(side="right", padx=(0, 6))
+    def _build_old_order_tab(self, tab: ttk.Frame) -> None:
+        # 添加工单卡片
+        add_border, add_card = _make_card(tab, padding=(14, 10))
+        add_border.pack(side="top", fill="x", pady=(0, 10))
 
-        log_wrap = tk.Frame(
-            log_card,
-            background=PALETTE["surface_alt"],
+        add_title_row = ttk.Frame(add_card, style="Card.TFrame")
+        add_title_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(add_title_row, text="添加旧工单", style="SectionTitle.TLabel").pack(side="left")
+        ttk.Label(
+            add_title_row,
+            text="回车添加；支持逗号/空格分隔，或直接粘贴 Excel 多行工单编号（ZipCrypto 加密，解压密码 = 前缀 + 工单号）",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(10, 0))
+
+        add_row = ttk.Frame(add_card, style="Card.TFrame")
+        add_row.pack(fill="x")
+        ttk.Label(add_row, text="工单编号").pack(side="left")
+        self.old_order_entry = ttk.Entry(add_row, textvariable=self.old_order_var)
+        self.old_order_entry.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        self.old_order_entry.bind("<Return>", lambda _e: self.add_old_order())
+        self.old_order_entry.bind(
+            "<<Paste>>",
+            lambda _e: self._handle_multiline_paste(self.old_order_entry, "工单编号"),
+        )
+
+        self.old_add_button = ttk.Button(
+            add_row, text="添加", style="Primary.TButton", command=self.add_old_order
+        )
+        self.old_add_button.pack(side="left")
+
+        self.old_batch_button = ttk.Button(
+            add_row,
+            text="批量导入…",
+            style="Secondary.TButton",
+            command=self.open_old_order_batch_import,
+        )
+        self.old_batch_button.pack(side="left", padx=(8, 0))
+
+        # 中部可拖动分栏（上方：旧工单表格 + 固定导出操作卡片；下方：运行记录卡片）
+        paned = ttk.PanedWindow(tab, orient="vertical", style="App.TPanedwindow")
+        paned.pack(side="top", fill="both", expand=True)
+
+        top_pane = ttk.Frame(paned, style="App.TFrame")
+        paned.add(top_pane, weight=3)
+
+        dock_widgets = self._build_export_dock(
+            top_pane,
+            output_var=self.old_output_var,
+            progress_text_var=self.old_progress_text_var,
+            on_choose_folder=lambda: self._choose_folder(
+                self.old_output_var, "old_order_output_dir", self.old_log, "旧工单导出目录"
+            ),
+            on_open_folder=lambda: self.open_output_folder(self.old_output_var),
+            on_start=self.start_old_export,
+            on_start_selected=self.start_old_export_selected,
+            on_retry_failed=self.retry_failed_old_orders,
+            on_cancel=self.cancel_export,
+        )
+        self.old_output_entry = dock_widgets["output_entry"]
+        self.old_change_folder_button = dock_widgets["change_btn"]
+        self.old_open_folder_button = dock_widgets["open_btn"]
+        self.old_start_button = dock_widgets["start_btn"]
+        self.old_export_selected_button = dock_widgets["export_selected_btn"]
+        self.old_retry_failed_button = dock_widgets["retry_failed_btn"]
+        self.old_cancel_button = dock_widgets["cancel_btn"]
+        self.old_progress = dock_widgets["progress"]
+
+        # 旧工单表格卡片
+        task_border, task_card = _make_card(top_pane, padding=(12, 10))
+        task_border.pack(side="top", fill="both", expand=True)
+
+        task_header = ttk.Frame(task_card, style="Card.TFrame")
+        task_header.pack(fill="x", pady=(0, 8))
+        ttk.Label(task_header, text="旧工单任务", style="SectionTitle.TLabel").pack(side="left")
+        self.old_count_label = ttk.Label(task_header, text="共 0 个工单", style="Muted.TLabel")
+        self.old_count_label.pack(side="left", padx=(10, 0))
+
+        self.old_clear_button = ttk.Button(
+            task_header, text="清空列表", style="Tool.TButton", command=self.clear_all_old_orders
+        )
+        self.old_clear_button.pack(side="right")
+        self.old_delete_button = ttk.Button(
+            task_header, text="删除所选", style="Tool.TButton", command=self.delete_old_order
+        )
+        self.old_delete_button.pack(side="right", padx=(0, 6))
+        self.old_refresh_button = ttk.Button(
+            task_header, text="刷新信息", style="Tool.TButton", command=self.refresh_old_orders
+        )
+        self.old_refresh_button.pack(side="right", padx=(0, 6))
+
+        table_wrap = tk.Frame(
+            task_card,
+            background="#FFFFFF",
             highlightbackground=PALETTE["border"],
             highlightthickness=1,
             bd=0,
         )
-        log_wrap.pack(fill="both", expand=True)
+        table_wrap.pack(fill="both", expand=True)
 
-        self.log_text = tk.Text(
-            log_wrap,
-            height=3,
-            wrap="word",
-            state="disabled",
-            font=("Consolas", 9),
-            background=PALETTE["surface_alt"],
-            foreground=PALETTE["text"],
-            relief="flat",
-            borderwidth=0,
-            padx=8,
-            pady=6,
+        old_columns = (
+            "order_id",
+            "inner_trans_name",
+            "inner_trans_id",
+            "depart_name",
+            "order_name",
+            "status",
         )
-        self.log_text.tag_configure("timestamp", foreground=PALETTE["text_muted"])
-        self.log_text.tag_configure("info", foreground=PALETTE["text"])
-        self.log_text.tag_configure("success", foreground=PALETTE["success"])
-        self.log_text.tag_configure("warn", foreground=PALETTE["warn"])
-        self.log_text.tag_configure("error", foreground=PALETTE["error"])
+        self.old_column_headings: dict[str, tuple[str, int, str]] = {
+            "order_id": ("工单编号", 172, "center"),
+            "inner_trans_name": ("台区名称", 160, "w"),
+            "inner_trans_id": ("台区编号", 104, "center"),
+            "depart_name": ("维护单位", 136, "w"),
+            "order_name": ("工单名称", 164, "w"),
+            "status": ("状态", 82, "center"),
+        }
+        self.old_orders = ttk.Treeview(
+            table_wrap,
+            columns=old_columns,
+            show="headings",
+            selectmode="extended",
+            style="Modern.Treeview",
+            height=5,
+        )
+        self._init_tree_columns(
+            self.old_orders,
+            self.old_column_headings,
+            stretch_cols={"inner_trans_name", "depart_name", "order_name"},
+            on_sort=self.sort_old_by_column,
+        )
+        self._configure_tree_tags(self.old_orders)
 
-        log_scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=log_scroll.set)
-        self.log_text.pack(side="left", fill="both", expand=True)
-        log_scroll.pack(side="right", fill="y")
+        self.old_orders.bind("<Delete>", lambda _e: self.delete_old_order())
+        self.old_orders.bind(
+            "<Control-a>",
+            lambda _e: self._select_all_in_tree(self.old_orders, self.update_old_count),
+        )
+        self.old_orders.bind(
+            "<Control-A>",
+            lambda _e: self._select_all_in_tree(self.old_orders, self.update_old_count),
+        )
+        self.old_orders.bind(
+            "<Control-c>",
+            lambda _e: self._copy_tree_column(self.old_orders, 0, "工单编号"),
+        )
+        self.old_orders.bind(
+            "<Control-C>",
+            lambda _e: self._copy_tree_column(self.old_orders, 0, "工单编号"),
+        )
+        self.old_orders.bind("<F5>", lambda _e: self.refresh_old_orders())
+        self.old_orders.bind("<<TreeviewSelect>>", lambda _e: self._on_tree_selection_changed())
+        self.old_orders.bind("<Button-3>", self._show_old_context_menu)
+
+        old_scroll = ttk.Scrollbar(table_wrap, orient="vertical", command=self.old_orders.yview)
+        self.old_orders.configure(yscrollcommand=old_scroll.set)
+        self.old_orders.pack(side="left", fill="both", expand=True)
+        old_scroll.pack(side="right", fill="y")
+
+        self.old_context_menu = tk.Menu(self.root, tearoff=0)
+        self.old_context_menu.add_command(
+            label="仅导出所选工单", command=self.start_old_export_selected
+        )
+        self.old_context_menu.add_command(
+            label="刷新所选工单信息", command=self.refresh_old_orders
+        )
+        self.old_context_menu.add_separator()
+        self.old_context_menu.add_command(
+            label="复制工单编号 (Ctrl+C)",
+            command=lambda: self._copy_tree_column(self.old_orders, 0, "工单编号"),
+        )
+        self.old_context_menu.add_command(
+            label="复制解压密码", command=self._copy_selected_old_passwords
+        )
+        self.old_context_menu.add_separator()
+        self.old_context_menu.add_command(label="删除所选 (Del)", command=self.delete_old_order)
+        self.old_context_menu.add_command(
+            label="全选 (Ctrl+A)",
+            command=lambda: self._select_all_in_tree(self.old_orders, self.update_old_count),
+        )
+
+        self.old_log_text = self._build_log_card(paned)
 
     # ------------------------------------------------------------------
-    # 日志与线程安全 UI 调度
+    # 通用表格 / 日志 / 剪贴板辅助方法
     # ------------------------------------------------------------------
-    def log(self, message: str, level: str | None = None) -> None:
+    @staticmethod
+    def _init_tree_columns(
+        tree: ttk.Treeview,
+        headings: dict[str, tuple[str, int, str]],
+        *,
+        stretch_cols: set[str],
+        on_sort: Callable[[str], None],
+    ) -> None:
+        for column, (label, width, anchor) in headings.items():
+            tree.heading(
+                column,
+                text=label,
+                anchor=anchor,
+                command=lambda col=column: on_sort(col),
+            )
+            tree.column(
+                column,
+                width=width,
+                minwidth=68,
+                anchor=anchor,
+                stretch=column in stretch_cols,
+            )
+
+    @staticmethod
+    def _configure_tree_tags(tree: ttk.Treeview) -> None:
+        tree.tag_configure("even", background="#FFFFFF")
+        tree.tag_configure("odd", background="#F8FAFC")
+        tree.tag_configure("status_pending", foreground=PALETTE["text"])
+        tree.tag_configure("status_running", foreground=PALETTE["running"])
+        tree.tag_configure("status_success", foreground=PALETTE["success"])
+        tree.tag_configure("status_failed", foreground=PALETTE["error"])
+        tree.tag_configure("status_cancelled", foreground=PALETTE["text_muted"])
+
+    @staticmethod
+    def _insert_tree_row(
+        tree: ttk.Treeview,
+        status_map: dict[str, str],
+        leading_values: tuple[Any, ...],
+        status_code: str = "pending",
+    ) -> str:
+        item = tree.insert(
+            "",
+            "end",
+            values=(*leading_values, STATUS_LABELS[status_code]),
+        )
+        status_map[item] = status_code
+        return item
+
+    @staticmethod
+    def _reapply_tree_tags(tree: ttk.Treeview, status_map: dict[str, str]) -> None:
+        for index, item in enumerate(tree.get_children()):
+            stripe = "even" if index % 2 == 0 else "odd"
+            status_code = status_map.get(item, "pending")
+            tree.item(item, tags=(stripe, f"status_{status_code}"))
+
+    @staticmethod
+    def _set_tree_row_status(
+        tree: ttk.Treeview,
+        status_map: dict[str, str],
+        item: str,
+        status_code: str,
+        updates: dict[int, str] | None = None,
+    ) -> None:
+        if not tree.exists(item):
+            return
+        values = list(tree.item(item, "values"))
+        if updates:
+            for col_idx, val in updates.items():
+                values[col_idx] = val
+        values[-1] = STATUS_LABELS.get(status_code, status_code)
+        tree.item(item, values=tuple(values))
+        status_map[item] = status_code
+        index = tree.index(item)
+        stripe = "even" if index % 2 == 0 else "odd"
+        tree.item(item, tags=(stripe, f"status_{status_code}"))
+
+    def _sort_tree(
+        self,
+        tree: ttk.Treeview,
+        status_map: dict[str, str],
+        headings: dict[str, tuple[str, int, str]],
+        sort_state: tuple[str | None, bool],
+        column: str,
+        *,
+        numeric_cols: set[str] | None = None,
+    ) -> tuple[str | None, bool]:
+        prev_col, prev_desc = sort_state
+        descending = not prev_desc if prev_col == column else False
+        new_state = (column, descending)
+
+        items = list(tree.get_children())
+        num_cols = numeric_cols or set()
+
+        def sort_key(item: str) -> tuple[int, Any]:
+            val = str(tree.set(item, column)).strip()
+            if column in num_cols:
+                if val.isdigit():
+                    return (0, int(val))
+                return (1, val)
+            return (0, val.lower())
+
+        items.sort(key=sort_key, reverse=descending)
+        for index, item in enumerate(items):
+            tree.move(item, "", index)
+        self._reapply_tree_tags(tree, status_map)
+
+        for col, (label, _width, anchor) in headings.items():
+            suffix = (" ▼" if descending else " ▲") if col == column else ""
+            tree.heading(col, text=label + suffix, anchor=anchor)
+        return new_state
+
+    def _append_log(self, widget: tk.Text, message: str, level: str | None = None) -> None:
         resolved_level = level or _infer_log_level(message)
         stamp = time.strftime("%H:%M:%S")
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", f"[{stamp}] ", "timestamp")
-        self.log_text.insert("end", f"{message}\n", resolved_level)
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+        widget.configure(state="normal")
+        widget.insert("end", f"[{stamp}] ", "timestamp")
+        widget.insert("end", f"{message}\n", resolved_level)
+        widget.see("end")
+        widget.configure(state="disabled")
 
-    def clear_log(self) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
+    def log(self, message: str, level: str | None = None) -> None:
+        self._append_log(self.log_text, message, level=level)
 
-    def copy_log(self) -> None:
-        content = self.log_text.get("1.0", "end-1c").strip()
+    def old_log(self, message: str, level: str | None = None) -> None:
+        self._append_log(self.old_log_text, message, level=level)
+
+    @staticmethod
+    def _clear_log_widget(widget: tk.Text) -> None:
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.configure(state="disabled")
+
+    def _copy_log_widget(self, widget: tk.Text) -> None:
+        content = widget.get("1.0", "end-1c").strip()
         if not content:
             self.status_var.set("当前没有可复制的运行记录")
             return
@@ -802,54 +1236,187 @@ class ExportApp:
             callback(*args)
         self.root.after(50, self.process_ui_queue)
 
-    # ------------------------------------------------------------------
-    # 任务表格辅助方法
-    # ------------------------------------------------------------------
-    def _insert_task_row(
-        self,
-        org: str,
-        org_name: str,
-        tg: str,
-        tg_name: str,
-        user_count: Any,
-        status_code: str = "pending",
+    def _handle_multiline_paste(self, entry: ttk.Entry, label: str) -> str | None:
+        try:
+            clip = self.root.clipboard_get()
+        except tk.TclError:
+            return None
+        if "\n" not in clip and "\r" not in clip:
+            return None
+        codes = parse_tg_inputs(clip)
+        if not codes:
+            return "break"
+        joined = ", ".join(codes)
+        if entry.selection_present():
+            entry.delete("sel.first", "sel.last")
+        entry.insert("insert", joined)
+        self.status_var.set(f"已粘贴 {len(codes)} 个{label}，按回车或点击“添加”进行验证")
+        return "break"
+
+    def _select_all_in_tree(
+        self, tree: ttk.Treeview, count_updater: Callable[[], None]
     ) -> str:
-        item = self.tasks.insert(
-            "",
-            "end",
-            values=(org, org_name, tg, tg_name, str(user_count), STATUS_LABELS[status_code]),
-        )
-        self.row_status[item] = status_code
-        return item
+        children = tree.get_children()
+        if children:
+            tree.selection_set(children)
+            count_updater()
+            self._sync_action_states()
+        return "break"
 
-    def _set_row_status(
-        self,
-        item: str,
-        status_code: str,
-        *,
-        tg_name: str | None = None,
-        user_count: int | None = None,
-    ) -> None:
-        if not self.tasks.exists(item):
+    def _copy_tree_column(self, tree: ttk.Treeview, col_index: int, label: str) -> str:
+        selected = tree.selection()
+        if not selected:
+            self.status_var.set(f"请先选择要复制的{label}")
+            return "break"
+        lines = [str(tree.item(item, "values")[col_index]) for item in selected]
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(lines))
+        self.status_var.set(f"已复制 {len(lines)} 条{label}到剪贴板")
+        return "break"
+
+    def _on_tree_selection_changed(self) -> None:
+        self.update_count()
+        self.update_old_count()
+        self._sync_action_states()
+
+    # ------------------------------------------------------------------
+    # 状态指示器与全局忙闲控制
+    # ------------------------------------------------------------------
+    def _current_tab_index(self) -> int:
+        try:
+            return int(self.notebook.index(self.notebook.select()))
+        except Exception:
+            return 0
+
+    def update_db_indicator(self) -> None:
+        tab_idx = self._current_tab_index()
+        if tab_idx == 1:
+            mysql_db = self.settings.get("mysql_db", {})
+            host = str(mysql_db.get("host", "")).strip()
+            port = str(mysql_db.get("port", "")).strip()
+            if host:
+                addr = f"{host}:{port}" if port else host
+                self.db_status_label.configure(
+                    text=f"● MySQL 数据库：{addr}",
+                    foreground=PALETTE["success"],
+                    background=PALETTE["success_bg"],
+                )
+            else:
+                self.db_status_label.configure(
+                    text="● 未配置 MySQL（点击配置）",
+                    foreground=PALETTE["error"],
+                    background=PALETTE["error_bg"],
+                )
+        else:
+            db = self.settings.get("db", {})
+            host = str(db.get("host", "")).strip()
+            port = str(db.get("port", "")).strip()
+            if host:
+                addr = f"{host}:{port}" if port else host
+                self.db_status_label.configure(
+                    text=f"● PG 数据库：{addr}",
+                    foreground=PALETTE["success"],
+                    background=PALETTE["success_bg"],
+                )
+            else:
+                self.db_status_label.configure(
+                    text="● 未配置 PG 数据库（点击配置）",
+                    foreground=PALETTE["error"],
+                    background=PALETTE["error_bg"],
+                )
+
+    def _sync_action_states(self) -> None:
+        if self.busy:
             return
-        values = list(self.tasks.item(item, "values"))
-        if tg_name is not None:
-            values[3] = tg_name
-        if user_count is not None:
-            values[4] = str(user_count)
-        values[5] = STATUS_LABELS.get(status_code, status_code)
-        self.tasks.item(item, values=tuple(values))
-        self.row_status[item] = status_code
-        index = self.tasks.index(item)
-        stripe = "even" if index % 2 == 0 else "odd"
-        self.tasks.item(item, tags=(stripe, f"status_{status_code}"))
+        has_tasks = bool(self.tasks.get_children())
+        has_sel = bool(self.tasks.selection())
+        has_failed = any(
+            self.row_status.get(item) == "failed" for item in self.tasks.get_children()
+        )
+        self.start_button.configure(state="normal" if has_tasks else "disabled")
+        self.export_selected_button.configure(state="normal" if has_sel else "disabled")
+        self.retry_failed_button.configure(state="normal" if has_failed else "disabled")
+        self.delete_button.configure(state="normal" if has_sel else "disabled")
+        self.clear_tasks_button.configure(state="normal" if has_tasks else "disabled")
+        self.refresh_button.configure(state="normal" if has_tasks else "disabled")
 
-    def _reapply_row_tags(self) -> None:
-        for index, item in enumerate(self.tasks.get_children()):
-            stripe = "even" if index % 2 == 0 else "odd"
-            status_code = self.row_status.get(item, "pending")
-            self.tasks.item(item, tags=(stripe, f"status_{status_code}"))
+        has_old = bool(self.old_orders.get_children())
+        has_old_sel = bool(self.old_orders.selection())
+        has_old_failed = any(
+            self.old_row_status.get(item) == "failed"
+            for item in self.old_orders.get_children()
+        )
+        self.old_start_button.configure(state="normal" if has_old else "disabled")
+        self.old_export_selected_button.configure(state="normal" if has_old_sel else "disabled")
+        self.old_retry_failed_button.configure(state="normal" if has_old_failed else "disabled")
+        self.old_delete_button.configure(state="normal" if has_old_sel else "disabled")
+        self.old_clear_button.configure(state="normal" if has_old else "disabled")
+        self.old_refresh_button.configure(state="normal" if has_old else "disabled")
 
+    def set_busy(
+        self,
+        busy: bool,
+        status: str,
+        *,
+        allow_cancel: bool = False,
+        active_tab: int | None = None,
+    ) -> None:
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        tab_idx = self._current_tab_index() if active_tab is None else active_tab
+
+        # 锁定非活动标签页切换，防止并发修改或状态混乱
+        for idx in (0, 1):
+            if idx != tab_idx:
+                self.notebook.tab(idx, state="disabled" if busy else "normal")
+
+        self.settings_button.configure(state=state)
+
+        # Tab 1 控件
+        for widget in (
+            self.start_button,
+            self.export_selected_button,
+            self.retry_failed_button,
+            self.add_button,
+            self.batch_button,
+            self.delete_button,
+            self.clear_tasks_button,
+            self.refresh_button,
+            self.change_folder_button,
+            self.station_manage_button,
+            self.tg_entry,
+        ):
+            widget.configure(state=state)
+        self.station_combo.configure(state="disabled" if busy else "readonly")
+        self.cancel_button.configure(
+            state="normal" if (busy and allow_cancel and tab_idx == 0) else "disabled"
+        )
+
+        # Tab 2 控件
+        for widget in (
+            self.old_start_button,
+            self.old_export_selected_button,
+            self.old_retry_failed_button,
+            self.old_add_button,
+            self.old_batch_button,
+            self.old_delete_button,
+            self.old_clear_button,
+            self.old_refresh_button,
+            self.old_change_folder_button,
+            self.old_order_entry,
+        ):
+            widget.configure(state=state)
+        self.old_cancel_button.configure(
+            state="normal" if (busy and allow_cancel and tab_idx == 1) else "disabled"
+        )
+
+        self.status_var.set(status)
+        if not busy:
+            self._sync_action_states()
+
+    # ------------------------------------------------------------------
+    # 台区采集（Tab 1）辅助与操作
+    # ------------------------------------------------------------------
     def _find_item_by_key(self, org: str, tg: str) -> str | None:
         for item in self.tasks.get_children():
             values = self.tasks.item(item, "values")
@@ -892,73 +1459,25 @@ class ExportApp:
             text += f"（已选 {selected_count} 个）"
         self.count_label.configure(text=text)
 
-    def update_db_indicator(self) -> None:
-        db = self.settings.get("db", {})
-        host = str(db.get("host", "")).strip()
-        port = str(db.get("port", "")).strip()
-        if host:
-            addr = f"{host}:{port}" if port else host
-            self.db_status_label.configure(
-                text=f"● 数据库：{addr}",
-                foreground=PALETTE["success"],
-                background=PALETTE["success_bg"],
-            )
-        else:
-            self.db_status_label.configure(
-                text="● 未配置数据库（点击配置）",
-                foreground=PALETTE["error"],
-                background=PALETTE["error_bg"],
-            )
-
-    def _sync_action_states(self) -> None:
+    def sort_by_column(self, column: str) -> None:
         if self.busy:
             return
-        has_tasks = bool(self.tasks.get_children())
-        has_selection = bool(self.tasks.selection())
-        has_failed = any(
-            self.row_status.get(item) == "failed" for item in self.tasks.get_children()
+        self.sort_state = self._sort_tree(
+            self.tasks,
+            self.row_status,
+            self.column_headings,
+            self.sort_state,
+            column,
+            numeric_cols={"user_count"},
         )
-        self.start_button.configure(state="normal" if has_tasks else "disabled")
-        self.export_selected_button.configure(state="normal" if has_selection else "disabled")
-        self.retry_failed_button.configure(state="normal" if has_failed else "disabled")
-        self.delete_button.configure(state="normal" if has_selection else "disabled")
-        self.clear_tasks_button.configure(state="normal" if has_tasks else "disabled")
-        self.refresh_button.configure(state="normal" if has_tasks else "disabled")
-
-    def _on_selection_changed(self, _event: Any = None) -> None:
-        self.update_count()
-        self._sync_action_states()
-
-    def _select_all_tasks(self, _event: Any = None) -> str:
-        children = self.tasks.get_children()
-        if children:
-            self.tasks.selection_set(children)
-            self.update_count()
-            self._sync_action_states()
-        return "break"
-
-    def _copy_selected_column(self, col_index: int, label: str) -> None:
-        selected = self.tasks.selection()
-        if not selected:
-            self.status_var.set("请先选择要复制的台区")
-            return
-        lines = [str(self.tasks.item(item, "values")[col_index]) for item in selected]
-        self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(lines))
-        self.status_var.set(f"已复制 {len(lines)} 条{label}到剪贴板")
-
-    def _copy_selected_tg_codes(self, _event: Any = None) -> str:
-        self._copy_selected_column(2, "台区编号")
-        return "break"
 
     def _show_context_menu(self, event: Any) -> None:
         if self.busy:
             return
         row_id = self.tasks.identify_row(event.y)
-        if row_id:
-            if row_id not in self.tasks.selection():
-                self.tasks.selection_set(row_id)
-                self.tasks.focus(row_id)
+        if row_id and row_id not in self.tasks.selection():
+            self.tasks.selection_set(row_id)
+            self.tasks.focus(row_id)
         has_selection = bool(self.tasks.selection())
         state = "normal" if has_selection else "disabled"
         for idx in (0, 1, 3, 4, 6):
@@ -971,40 +1490,15 @@ class ExportApp:
         finally:
             self.context_menu.grab_release()
 
-    def sort_by_column(self, column: str) -> None:
-        if self.busy:
-            return
-        prev_col, prev_desc = self.sort_state
-        descending = not prev_desc if prev_col == column else False
-        self.sort_state = (column, descending)
-
-        items = list(self.tasks.get_children())
-
-        def sort_key(item: str) -> tuple[int, Any]:
-            val = str(self.tasks.set(item, column)).strip()
-            if column == "user_count":
-                if val.isdigit():
-                    return (0, int(val))
-                return (1, val)
-            return (0, val.lower())
-
-        items.sort(key=sort_key, reverse=descending)
-        for index, item in enumerate(items):
-            self.tasks.move(item, "", index)
-        self._reapply_row_tags()
-
-        for col, (label, _width, anchor) in self.column_headings.items():
-            suffix = (" ▼" if descending else " ▲") if col == column else ""
-            self.tasks.heading(col, text=label + suffix, anchor=anchor)
-
     def persist_tasks(self) -> None:
         self.settings["tasks"] = self.tasks_list()
         self.settings["stations"] = self.station_options
         self.settings["selected_station_code"] = self.selected_station_code
+        self.settings["old_orders"] = self.old_orders_list()
         try:
             save_settings(self.settings)
         except Exception as exc:
-            self.log(f"任务列表无法保存：{exc}", level="error")
+            self.log(f"配置无法保存：{exc}", level="error")
 
     def on_station_selected(self, _event: Any = None) -> None:
         selected_name = self.station_var.get()
@@ -1017,51 +1511,8 @@ class ExportApp:
         except Exception as exc:
             self.log(f"供电单位选择无法保存：{exc}", level="error")
 
-    def set_busy(self, busy: bool, status: str, *, allow_cancel: bool = False) -> None:
-        self.busy = busy
-        state = "disabled" if busy else "normal"
-        self.start_button.configure(state=state)
-        self.export_selected_button.configure(state=state)
-        self.retry_failed_button.configure(state=state)
-        self.settings_button.configure(state=state)
-        self.add_button.configure(state=state)
-        self.batch_button.configure(state=state)
-        self.delete_button.configure(state=state)
-        self.clear_tasks_button.configure(state=state)
-        self.refresh_button.configure(state=state)
-        self.change_folder_button.configure(state=state)
-        self.station_manage_button.configure(state=state)
-        self.station_combo.configure(state="disabled" if busy else "readonly")
-        self.tg_entry.configure(state=state)
-        self.cancel_button.configure(state="normal" if (busy and allow_cancel) else "disabled")
-        self.status_var.set(status)
-        if not busy:
-            self._sync_action_states()
-
-    # ------------------------------------------------------------------
-    # 添加台区（单行支持多行粘贴 + 批量导入弹窗）
-    # ------------------------------------------------------------------
-    def _on_tg_entry_paste(self, _event: Any = None) -> str | None:
-        try:
-            clip = self.root.clipboard_get()
-        except tk.TclError:
-            return None
-        if "\n" not in clip and "\r" not in clip:
-            return None
-        codes = parse_tg_inputs(clip)
-        if not codes:
-            return "break"
-        joined = ", ".join(codes)
-        if self.tg_entry.selection_present():
-            self.tg_entry.delete("sel.first", "sel.last")
-        self.tg_entry.insert("insert", joined)
-        self.status_var.set(f"已粘贴 {len(codes)} 个台区编号，按回车或点击“添加”进行验证")
-        return "break"
-
     def add_task(self) -> None:
-        org_name = self.station_var.get().strip()
-        raw_text = self.tg_var.get()
-        self._add_tg_codes(org_name, raw_text, clear_entry=True)
+        self._add_tg_codes(self.station_var.get().strip(), self.tg_var.get(), clear_entry=True)
 
     def _add_tg_codes(
         self,
@@ -1073,8 +1524,9 @@ class ExportApp:
         if self.busy:
             return
         if not self.settings.get("db", {}).get("host"):
-            self.status_var.set("请先在“系统配置”中填写数据库连接信息")
+            self.status_var.set("请先在“系统配置”中填写 PostgreSQL 数据库连接信息")
             self.log("未查询台区：尚未设置数据库连接。", level="warn")
+            self.open_settings(0)
             return
         org = next((code for code, name in self.station_options if name == org_name), None)
         if not org:
@@ -1105,7 +1557,7 @@ class ExportApp:
             self.status_var.set("输入的台区均已在导出任务列表中")
             return
 
-        self.set_busy(True, f"正在验证台区（共 {len(to_query)} 个）…")
+        self.set_busy(True, f"正在验证台区（共 {len(to_query)} 个）…", active_tab=0)
 
         def worker() -> None:
             error = None
@@ -1130,7 +1582,7 @@ class ExportApp:
             error: str | None,
             dup_count: int,
         ) -> None:
-            self.set_busy(False, "就绪")
+            self.set_busy(False, "就绪", active_tab=0)
             if error:
                 self.status_var.set("查询失败，未添加；详情见运行记录")
                 self.log(f"台区查询失败，未添加：{error}", level="error")
@@ -1147,8 +1599,11 @@ class ExportApp:
                     self.log(f"数据库中未查到台区 {tg_code}（{name}），未添加。", level="warn")
                     continue
                 tg_name, user_count = rec
-                last_item = self._insert_task_row(
-                    code, name, tg_code, tg_name, user_count, "pending"
+                last_item = self._insert_tree_row(
+                    self.tasks,
+                    self.row_status,
+                    (code, name, tg_code, tg_name, str(user_count)),
+                    "pending",
                 )
                 added += 1
                 last_added = (tg_name, user_count)
@@ -1158,10 +1613,11 @@ class ExportApp:
                 )
 
             if added:
-                self._reapply_row_tags()
+                self._reapply_tree_tags(self.tasks, self.row_status)
                 if last_item:
                     self.tasks.see(last_item)
                 self.update_count()
+                self._sync_action_states()
                 self.persist_tasks()
                 if clear_entry:
                     self.tg_var.set("")
@@ -1181,11 +1637,19 @@ class ExportApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def open_batch_import(self) -> None:
+    def _open_multiline_import_dialog(
+        self,
+        *,
+        title: str,
+        hint_text: str,
+        item_label: str,
+        include_station: bool,
+        on_submit: Callable[[str, str], None],
+    ) -> None:
         if self.busy:
             return
         dialog = tk.Toplevel(self.root)
-        dialog.title("批量导入台区编号")
+        dialog.title(title)
         dialog.configure(background=PALETTE["bg"])
         dialog.transient(self.root)
         dialog.geometry("520x440")
@@ -1194,24 +1658,23 @@ class ExportApp:
         frame = ttk.Frame(dialog, style="Dialog.TFrame", padding=16)
         frame.pack(fill="both", expand=True)
 
-        top = ttk.Frame(frame, style="Dialog.TFrame")
-        top.pack(fill="x", pady=(0, 8))
-        ttk.Label(top, text="所属供电单位", style="Dialog.TLabel").pack(side="left")
         station_var = tk.StringVar(value=self.station_var.get())
-        combo = ttk.Combobox(
-            top,
-            textvariable=station_var,
-            values=[name for _code, name in self.station_options],
-            state="readonly",
-            width=24,
-        )
-        combo.pack(side="left", padx=(8, 0))
+        if include_station:
+            top = ttk.Frame(frame, style="Dialog.TFrame")
+            top.pack(fill="x", pady=(0, 8))
+            ttk.Label(top, text="所属供电单位", style="Dialog.TLabel").pack(side="left")
+            combo = ttk.Combobox(
+                top,
+                textvariable=station_var,
+                values=[name for _code, name in self.station_options],
+                state="readonly",
+                width=24,
+            )
+            combo.pack(side="left", padx=(8, 0))
 
-        ttk.Label(
-            frame,
-            text="可直接从 Excel 粘贴一列台区编号（支持换行、逗号、分号、空格分隔）：",
-            style="DialogMuted.TLabel",
-        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(frame, text=hint_text, style="DialogMuted.TLabel").pack(
+            anchor="w", pady=(0, 6)
+        )
 
         text_wrap = tk.Frame(
             frame,
@@ -1237,11 +1700,11 @@ class ExportApp:
         text_box.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
-        count_var = tk.StringVar(value="已识别 0 个不重复编号")
+        count_var = tk.StringVar(value=f"已识别 0 个不重复{item_label}")
 
         def update_parsed_count(_event: Any = None) -> None:
             codes = parse_tg_inputs(text_box.get("1.0", "end"))
-            count_var.set(f"已识别 {len(codes)} 个不重复编号")
+            count_var.set(f"已识别 {len(codes)} 个不重复{item_label}")
 
         text_box.bind("<KeyRelease>", update_parsed_count)
         text_box.bind("<<Paste>>", lambda _e: dialog.after(10, update_parsed_count))
@@ -1249,7 +1712,7 @@ class ExportApp:
         def load_from_file() -> None:
             file_path = filedialog.askopenfilename(
                 parent=dialog,
-                title="选择包含台区编号的文本或 CSV 文件",
+                title=f"选择包含{item_label}的文本或 CSV 文件",
                 filetypes=[("文本 / CSV 文件", "*.txt *.csv"), ("所有文件", "*.*")],
             )
             if not file_path:
@@ -1272,14 +1735,13 @@ class ExportApp:
         def submit() -> None:
             raw = text_box.get("1.0", "end")
             if not parse_tg_inputs(raw):
-                messagebox.showwarning("没有有效编号", "请粘贴或导入至少一个台区编号。", parent=dialog)
+                messagebox.showwarning(
+                    "没有有效编号", f"请粘贴或导入至少一个{item_label}。", parent=dialog
+                )
                 return
             chosen_station = station_var.get().strip()
             dialog.destroy()
-            if chosen_station and chosen_station != self.station_var.get():
-                self.station_var.set(chosen_station)
-                self.on_station_selected()
-            self._add_tg_codes(chosen_station, raw, clear_entry=False)
+            on_submit(chosen_station, raw)
 
         footer = ttk.Frame(frame, style="Dialog.TFrame")
         footer.pack(fill="x", pady=(10, 0))
@@ -1287,9 +1749,9 @@ class ExportApp:
 
         btns = ttk.Frame(frame, style="Dialog.TFrame")
         btns.pack(fill="x", pady=(10, 0))
-        ttk.Button(btns, text="从文件导入…", style="Secondary.TButton", command=load_from_file).pack(
-            side="left"
-        )
+        ttk.Button(
+            btns, text="从文件导入…", style="Secondary.TButton", command=load_from_file
+        ).pack(side="left")
         ttk.Button(
             btns,
             text="清空",
@@ -1308,14 +1770,26 @@ class ExportApp:
         dialog.grab_set()
         text_box.focus_set()
 
-    # ------------------------------------------------------------------
-    # 刷新台区信息
-    # ------------------------------------------------------------------
+    def open_batch_import(self) -> None:
+        def _submit(chosen_station: str, raw: str) -> None:
+            if chosen_station and chosen_station != self.station_var.get():
+                self.station_var.set(chosen_station)
+                self.on_station_selected()
+            self._add_tg_codes(chosen_station, raw, clear_entry=False)
+
+        self._open_multiline_import_dialog(
+            title="批量导入台区编号",
+            hint_text="可直接从 Excel 粘贴一列台区编号（支持换行、逗号、分号、空格分隔）：",
+            item_label="台区编号",
+            include_station=True,
+            on_submit=_submit,
+        )
+
     def refresh_tasks(self) -> None:
         if self.busy:
             return
         if not self.settings.get("db", {}).get("host"):
-            self.status_var.set("请先在“系统配置”中填写数据库连接信息")
+            self.status_var.set("请先在“系统配置”中填写 PostgreSQL 数据库连接信息")
             self.log("未刷新台区信息：尚未设置数据库连接。", level="warn")
             return
         target_items = list(self.tasks.selection()) or list(self.tasks.get_children())
@@ -1331,7 +1805,7 @@ class ExportApp:
             item_by_pair[pair] = item
 
         scope_text = "所选" if self.tasks.selection() else "全部"
-        self.set_busy(True, f"正在刷新{scope_text}台区信息（{len(pairs)} 个）…")
+        self.set_busy(True, f"正在刷新{scope_text}台区信息（{len(pairs)} 个）…", active_tab=0)
         db_copy = self.settings["db"].copy()
 
         def worker() -> None:
@@ -1354,7 +1828,7 @@ class ExportApp:
             records: dict[tuple[str, str], tuple[str, int] | None],
             error: str | None,
         ) -> None:
-            self.set_busy(False, "就绪")
+            self.set_busy(False, "就绪", active_tab=0)
             if error:
                 self.status_var.set("刷新失败；详情见运行记录")
                 self.log(f"刷新台区信息失败：{error}", level="error")
@@ -1370,8 +1844,12 @@ class ExportApp:
                 if rec:
                     tg_name, user_count = rec
                     current_status = self.row_status.get(item, "pending")
-                    self._set_row_status(
-                        item, current_status, tg_name=tg_name, user_count=user_count
+                    self._set_tree_row_status(
+                        self.tasks,
+                        self.row_status,
+                        item,
+                        current_status,
+                        updates={3: tg_name, 4: str(user_count)},
                     )
                     updated += 1
                 else:
@@ -1387,6 +1865,663 @@ class ExportApp:
             self.log(msg + "。", level="success" if updated else "warn")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def delete_task(self) -> None:
+        if self.busy:
+            return
+        selected = self.tasks.selection()
+        if not selected:
+            messagebox.showinfo("删除台区", "请先选择要删除的台区。", parent=self.root)
+            return
+        for item in selected:
+            self.row_status.pop(item, None)
+            self.tasks.delete(item)
+        self._reapply_tree_tags(self.tasks, self.row_status)
+        self.update_count()
+        self._sync_action_states()
+        self.persist_tasks()
+        self.status_var.set(f"已删除 {len(selected)} 个台区任务")
+
+    def clear_all_tasks(self) -> None:
+        if self.busy:
+            return
+        children = self.tasks.get_children()
+        if not children:
+            return
+        if not messagebox.askyesno(
+            "清空任务列表",
+            f"确定要清空全部 {len(children)} 个台区任务吗？",
+            parent=self.root,
+        ):
+            return
+        for item in children:
+            self.row_status.pop(item, None)
+            self.tasks.delete(item)
+        self.update_count()
+        self._sync_action_states()
+        self.persist_tasks()
+        self.status_var.set("已清空台区任务列表")
+        self.log("已清空台区任务列表。")
+
+    def start_export(self) -> None:
+        self._run_export(list(self.tasks.get_children()))
+
+    def start_export_selected(self) -> None:
+        selected = list(self.tasks.selection())
+        if not selected:
+            messagebox.showinfo("仅导出所选", "请先在列表中选择要导出的台区。", parent=self.root)
+            return
+        self._run_export(selected)
+
+    def retry_failed_tasks(self) -> None:
+        failed_items = [
+            item for item in self.tasks.get_children() if self.row_status.get(item) == "failed"
+        ]
+        if not failed_items:
+            self.status_var.set("当前没有失败项需要重试")
+            return
+        self._run_export(failed_items)
+
+    def _run_export(self, target_items: list[str]) -> None:
+        if self.busy:
+            return
+        if not target_items:
+            messagebox.showwarning("没有任务", "请至少添加一个台区。", parent=self.root)
+            return
+        if not self.settings.get("db", {}).get("host") or not self.settings.get("zip_password"):
+            messagebox.showinfo(
+                "需要配置", "请先填写 PostgreSQL 数据库连接和压缩包密码。", parent=self.root
+            )
+            self.open_settings(0)
+            return
+        output = self.output_var.get().strip()
+        if not output:
+            messagebox.showwarning("请选择文件夹", "请先选择导出文件夹。", parent=self.root)
+            return
+        try:
+            Path(output).mkdir(parents=True, exist_ok=True)
+            self.settings["output_dir"] = output
+            self.settings["stations"] = self.station_options
+            save_settings(self.settings)
+        except Exception as exc:
+            messagebox.showerror("无法使用此文件夹", str(exc), parent=self.root)
+            return
+
+        for item in target_items:
+            self._set_tree_row_status(self.tasks, self.row_status, item, "pending")
+        tasks = self._items_to_tasks(target_items)
+        self._active_export_total = len(tasks)
+
+        self.cancel_event.clear()
+        self.set_busy(True, "正在连接 PostgreSQL 数据库…", allow_cancel=True, active_tab=0)
+        self.progress.configure(maximum=len(tasks), value=0)
+        self.progress_text_var.set(f"0 / {len(tasks)}")
+        self.log(f"开始处理 {len(tasks)} 个台区，导出位置：{output}")
+
+        db_copy = self.settings["db"].copy()
+        zip_password = str(self.settings["zip_password"])
+
+        def handle_progress(val: int) -> None:
+            self.progress.configure(value=val)
+            self.progress_text_var.set(f"{val} / {self._active_export_total}")
+
+        def handle_task_update(
+            task: dict[str, str],
+            state: str,
+            tg_name: str | None,
+            user_count: int | None,
+        ) -> None:
+            item = self._find_item_by_key(task["org"], task["tg"])
+            if not item:
+                return
+            updates: dict[int, str] = {}
+            if tg_name is not None:
+                updates[3] = tg_name
+            if user_count is not None:
+                updates[4] = str(user_count)
+            self._set_tree_row_status(
+                self.tasks, self.row_status, item, state, updates=updates or None
+            )
+            if state == "running":
+                self.tasks.see(item)
+            if state == "success" and updates:
+                self.update_count()
+
+        def worker() -> None:
+            summary = export_tasks(
+                db_copy,
+                zip_password,
+                tasks,
+                output,
+                on_status=lambda text: self.post_ui(self.status_var.set, text),
+                on_log=lambda text: self.post_ui(self.log, text),
+                on_progress=lambda val: self.post_ui(handle_progress, val),
+                on_task_update=lambda task, state, tg_name, user_count: self.post_ui(
+                    handle_task_update, task, state, tg_name, user_count
+                ),
+                cancel_event=self.cancel_event,
+            )
+            self.post_ui(self._finish_export_common, summary, 0, self.log, self.output_var)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # 旧工单导出（Tab 2）辅助与操作
+    # ------------------------------------------------------------------
+    def _find_old_item_by_id(self, order_id: str) -> str | None:
+        for item in self.old_orders.get_children():
+            values = self.old_orders.item(item, "values")
+            if str(values[0]) == order_id:
+                return item
+        return None
+
+    def _items_to_old_orders(self, items: tuple[str, ...] | list[str]) -> list[dict[str, str]]:
+        return [
+            {
+                "order_id": str(values[0]),
+                "inner_trans_name": str(values[1]),
+                "inner_trans_id": str(values[2]),
+                "depart_name": str(values[3]),
+                "order_name": str(values[4]),
+            }
+            for values in (self.old_orders.item(item, "values") for item in items)
+        ]
+
+    def old_orders_list(self) -> list[dict[str, str]]:
+        return self._items_to_old_orders(self.old_orders.get_children())
+
+    def update_old_count(self) -> None:
+        count = len(self.old_orders.get_children())
+        selected = len(self.old_orders.selection())
+        text = f"共 {count} 个工单"
+        if selected:
+            text += f"（已选 {selected} 个）"
+        self.old_count_label.configure(text=text)
+
+    def sort_old_by_column(self, column: str) -> None:
+        if self.busy:
+            return
+        self.old_sort_state = self._sort_tree(
+            self.old_orders,
+            self.old_row_status,
+            self.old_column_headings,
+            self.old_sort_state,
+            column,
+        )
+
+    def _show_old_context_menu(self, event: Any) -> None:
+        if self.busy:
+            return
+        row_id = self.old_orders.identify_row(event.y)
+        if row_id and row_id not in self.old_orders.selection():
+            self.old_orders.selection_set(row_id)
+            self.old_orders.focus(row_id)
+        has_selection = bool(self.old_orders.selection())
+        state = "normal" if has_selection else "disabled"
+        for idx in (0, 1, 3, 4, 6):
+            self.old_context_menu.entryconfigure(idx, state=state)
+        self.old_context_menu.entryconfigure(
+            7, state="normal" if self.old_orders.get_children() else "disabled"
+        )
+        try:
+            self.old_context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.old_context_menu.grab_release()
+
+    def _copy_selected_old_passwords(self) -> None:
+        selected = self.old_orders.selection()
+        if not selected:
+            self.status_var.set("请先选择要复制解压密码的工单")
+            return
+        prefix = str(self.settings.get("old_order_zip_prefix", DEFAULT_OLD_ORDER_ZIP_PREFIX))
+        lines = [f"{prefix}{self.old_orders.item(item, 'values')[0]}" for item in selected]
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(lines))
+        self.status_var.set(f"已复制 {len(lines)} 条解压密码到剪贴板")
+
+    def add_old_order(self) -> None:
+        self._add_old_order_ids(self.old_order_var.get(), clear_entry=True)
+
+    def _add_old_order_ids(self, raw_text: str, *, clear_entry: bool = False) -> None:
+        if self.busy:
+            return
+        mysql_db = self.settings.get("mysql_db", {})
+        if not mysql_db.get("host"):
+            self.status_var.set("请先在“系统配置”中填写 MySQL 数据库连接信息")
+            self.old_log("未查询旧工单：尚未设置 MySQL 数据库连接。", level="warn")
+            self.open_settings(1)
+            return
+
+        order_ids = parse_tg_inputs(raw_text)
+        if not order_ids:
+            self.status_var.set("请输入工单编号")
+            self.old_order_entry.focus_set()
+            return
+
+        existing = {
+            str(self.old_orders.item(item, "values")[0])
+            for item in self.old_orders.get_children()
+        }
+        to_query: list[str] = []
+        skipped_dup = 0
+        for order_id in order_ids:
+            if order_id in existing:
+                skipped_dup += 1
+                self.old_log(f"工单 {order_id} 已存在，未重复添加。", level="warn")
+            else:
+                to_query.append(order_id)
+
+        if not to_query:
+            self.status_var.set("输入的工单均已在导出任务列表中")
+            return
+
+        self.set_busy(True, f"正在验证旧工单（共 {len(to_query)} 个）…", active_tab=1)
+        mysql_copy = mysql_db.copy()
+
+        def worker() -> None:
+            error = None
+            records: dict[str, dict[str, str] | None] = {}
+            try:
+                records = query_old_order_summaries(mysql_copy, to_query)
+            except Exception as exc:
+                error = redact_error(exc, [str(mysql_copy.get("password", ""))])
+            self.post_ui(finish_add, to_query, records, error, skipped_dup)
+
+        def finish_add(
+            queried: list[str],
+            records: dict[str, dict[str, str] | None],
+            error: str | None,
+            dup_count: int,
+        ) -> None:
+            self.set_busy(False, "就绪", active_tab=1)
+            if error:
+                self.status_var.set("旧工单查询失败，未添加；详情见运行记录")
+                self.old_log(f"旧工单查询失败，未添加：{error}", level="error")
+                return
+
+            added = 0
+            not_found: list[str] = []
+            last_added_name = ""
+            last_item: str | None = None
+            for order_id in queried:
+                rec = records.get(order_id)
+                if not rec:
+                    not_found.append(order_id)
+                    self.old_log(f"数据库中未查到工单 {order_id}，未添加。", level="warn")
+                    continue
+                last_item = self._insert_tree_row(
+                    self.old_orders,
+                    self.old_row_status,
+                    (
+                        rec["order_id"],
+                        rec["inner_trans_name"],
+                        rec["inner_trans_id"],
+                        rec["depart_name"],
+                        rec["order_name"],
+                    ),
+                    "pending",
+                )
+                added += 1
+                last_added_name = f"{rec['inner_trans_name']}（{rec['order_id']}）"
+                self.old_log(
+                    f"已添加有效工单：{rec['inner_trans_name']}（{rec['order_id']}，{rec['depart_name']}）。",
+                    level="success",
+                )
+
+            if added:
+                self._reapply_tree_tags(self.old_orders, self.old_row_status)
+                if last_item:
+                    self.old_orders.see(last_item)
+                self.update_old_count()
+                self._sync_action_states()
+                self.persist_tasks()
+                if clear_entry:
+                    self.old_order_var.set("")
+                    self.old_order_entry.focus_set()
+
+            if len(queried) == 1 and added == 1:
+                self.status_var.set(f"已添加工单：{last_added_name}")
+            elif len(queried) == 1 and not_found:
+                self.status_var.set(f"未查到工单 {not_found[0]}，未添加")
+            else:
+                parts = [f"新增 {added} 个"]
+                if not_found:
+                    parts.append(f"未查到 {len(not_found)} 个")
+                if dup_count:
+                    parts.append(f"跳过重复 {dup_count} 个")
+                self.status_var.set("批量添加完成：" + "，".join(parts))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_old_order_batch_import(self) -> None:
+        self._open_multiline_import_dialog(
+            title="批量导入旧工单编号",
+            hint_text="可直接从 Excel 粘贴一列工单编号（支持换行、逗号、分号、空格分隔）：",
+            item_label="工单编号",
+            include_station=False,
+            on_submit=lambda _station, raw: self._add_old_order_ids(raw, clear_entry=False),
+        )
+
+    def refresh_old_orders(self) -> None:
+        if self.busy:
+            return
+        mysql_db = self.settings.get("mysql_db", {})
+        if not mysql_db.get("host"):
+            self.status_var.set("请先在“系统配置”中填写 MySQL 数据库连接信息")
+            self.old_log("未刷新旧工单信息：尚未设置 MySQL 数据库连接。", level="warn")
+            return
+        target_items = list(self.old_orders.selection()) or list(self.old_orders.get_children())
+        if not target_items:
+            return
+
+        order_ids = [str(self.old_orders.item(item, "values")[0]) for item in target_items]
+        item_by_id = dict(zip(order_ids, target_items))
+
+        scope_text = "所选" if self.old_orders.selection() else "全部"
+        self.set_busy(True, f"正在刷新{scope_text}旧工单信息（{len(order_ids)} 个）…", active_tab=1)
+        mysql_copy = mysql_db.copy()
+
+        def worker() -> None:
+            error = None
+            records: dict[str, dict[str, str] | None] = {}
+            try:
+                records = query_old_order_summaries(mysql_copy, order_ids)
+            except Exception as exc:
+                error = redact_error(exc, [str(mysql_copy.get("password", ""))])
+            self.post_ui(finish_refresh, order_ids, records, error)
+
+        def finish_refresh(
+            queried_ids: list[str],
+            records: dict[str, dict[str, str] | None],
+            error: str | None,
+        ) -> None:
+            self.set_busy(False, "就绪", active_tab=1)
+            if error:
+                self.status_var.set("刷新旧工单失败；详情见运行记录")
+                self.old_log(f"刷新旧工单信息失败：{error}", level="error")
+                return
+
+            updated = 0
+            missing = 0
+            for order_id in queried_ids:
+                item = item_by_id.get(order_id)
+                if not item or not self.old_orders.exists(item):
+                    continue
+                rec = records.get(order_id)
+                if rec:
+                    current_status = self.old_row_status.get(item, "pending")
+                    self._set_tree_row_status(
+                        self.old_orders,
+                        self.old_row_status,
+                        item,
+                        current_status,
+                        updates={
+                            1: rec["inner_trans_name"],
+                            2: rec["inner_trans_id"],
+                            3: rec["depart_name"],
+                            4: rec["order_name"],
+                        },
+                    )
+                    updated += 1
+                else:
+                    missing += 1
+                    self.old_log(f"刷新时未查到工单 {order_id}。", level="warn")
+
+            self.update_old_count()
+            self.persist_tasks()
+            msg = f"已刷新 {updated} 个旧工单信息"
+            if missing:
+                msg += f"，未查到 {missing} 个"
+            self.status_var.set(msg)
+            self.old_log(msg + "。", level="success" if updated else "warn")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def delete_old_order(self) -> None:
+        if self.busy:
+            return
+        selected = self.old_orders.selection()
+        if not selected:
+            messagebox.showinfo("删除工单", "请先选择要删除的旧工单。", parent=self.root)
+            return
+        for item in selected:
+            self.old_row_status.pop(item, None)
+            self.old_orders.delete(item)
+        self._reapply_tree_tags(self.old_orders, self.old_row_status)
+        self.update_old_count()
+        self._sync_action_states()
+        self.persist_tasks()
+        self.status_var.set(f"已删除 {len(selected)} 个旧工单任务")
+
+    def clear_all_old_orders(self) -> None:
+        if self.busy:
+            return
+        children = self.old_orders.get_children()
+        if not children:
+            return
+        if not messagebox.askyesno(
+            "清空旧工单列表",
+            f"确定要清空全部 {len(children)} 个旧工单任务吗？",
+            parent=self.root,
+        ):
+            return
+        for item in children:
+            self.old_row_status.pop(item, None)
+            self.old_orders.delete(item)
+        self.update_old_count()
+        self._sync_action_states()
+        self.persist_tasks()
+        self.status_var.set("已清空旧工单任务列表")
+        self.old_log("已清空旧工单任务列表。")
+
+    def start_old_export(self) -> None:
+        self._run_old_export(list(self.old_orders.get_children()))
+
+    def start_old_export_selected(self) -> None:
+        selected = list(self.old_orders.selection())
+        if not selected:
+            messagebox.showinfo("仅导出所选", "请先在列表中选择要导出的旧工单。", parent=self.root)
+            return
+        self._run_old_export(selected)
+
+    def retry_failed_old_orders(self) -> None:
+        failed_items = [
+            item
+            for item in self.old_orders.get_children()
+            if self.old_row_status.get(item) == "failed"
+        ]
+        if not failed_items:
+            self.status_var.set("当前没有失败的旧工单需要重试")
+            return
+        self._run_old_export(failed_items)
+
+    def _run_old_export(self, target_items: list[str]) -> None:
+        if self.busy:
+            return
+        if not target_items:
+            messagebox.showwarning("没有任务", "请至少添加一个旧工单。", parent=self.root)
+            return
+        mysql_db = self.settings.get("mysql_db", {})
+        if not mysql_db.get("host"):
+            messagebox.showinfo("需要配置", "请先填写 MySQL 数据库连接信息。", parent=self.root)
+            self.open_settings(1)
+            return
+        output = self.old_output_var.get().strip()
+        if not output:
+            messagebox.showwarning("请选择文件夹", "请先选择旧工单导出文件夹。", parent=self.root)
+            return
+        try:
+            Path(output).mkdir(parents=True, exist_ok=True)
+            self.settings["old_order_output_dir"] = output
+            save_settings(self.settings)
+        except Exception as exc:
+            messagebox.showerror("无法使用此文件夹", str(exc), parent=self.root)
+            return
+
+        for item in target_items:
+            self._set_tree_row_status(self.old_orders, self.old_row_status, item, "pending")
+        orders = self._items_to_old_orders(target_items)
+        self._active_old_export_total = len(orders)
+
+        self.cancel_event.clear()
+        self.set_busy(True, "正在连接 MySQL 数据库…", allow_cancel=True, active_tab=1)
+        self.old_progress.configure(maximum=len(orders), value=0)
+        self.old_progress_text_var.set(f"0 / {len(orders)}")
+        self.old_log(f"开始处理 {len(orders)} 个旧工单，导出位置：{output}")
+
+        mysql_copy = mysql_db.copy()
+        zip_prefix = str(self.settings.get("old_order_zip_prefix", DEFAULT_OLD_ORDER_ZIP_PREFIX))
+
+        def handle_progress(val: int) -> None:
+            self.old_progress.configure(value=val)
+            self.old_progress_text_var.set(f"{val} / {self._active_old_export_total}")
+
+        def handle_task_update(
+            order: dict[str, str],
+            state: str,
+            meta: dict[str, str] | None,
+        ) -> None:
+            item = self._find_old_item_by_id(order["order_id"])
+            if not item:
+                return
+            updates: dict[int, str] | None = None
+            if meta:
+                updates = {
+                    1: meta["inner_trans_name"],
+                    2: meta["inner_trans_id"],
+                    3: meta["depart_name"],
+                    4: meta["order_name"],
+                }
+            self._set_tree_row_status(
+                self.old_orders, self.old_row_status, item, state, updates=updates
+            )
+            if state == "running":
+                self.old_orders.see(item)
+
+        def worker() -> None:
+            summary = export_old_orders(
+                mysql_copy,
+                orders,
+                output,
+                zip_prefix=zip_prefix,
+                on_status=lambda text: self.post_ui(self.status_var.set, text),
+                on_log=lambda text: self.post_ui(self.old_log, text),
+                on_progress=lambda val: self.post_ui(handle_progress, val),
+                on_task_update=lambda order, state, meta: self.post_ui(
+                    handle_task_update, order, state, meta
+                ),
+                cancel_event=self.cancel_event,
+            )
+            self.post_ui(
+                self._finish_export_common, summary, 1, self.old_log, self.old_output_var
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # 共用导出取消 / 结束 / 目录选择与打开
+    # ------------------------------------------------------------------
+    def cancel_export(self) -> None:
+        if self.busy and not self.cancel_event.is_set():
+            self.cancel_event.set()
+            self.cancel_button.configure(state="disabled")
+            self.old_cancel_button.configure(state="disabled")
+            self.status_var.set("正在取消…")
+            msg = "已请求取消导出，等待当前任务处理完成…"
+            if self._current_tab_index() == 1:
+                self.old_log(msg, level="warn")
+            else:
+                self.log(msg, level="warn")
+
+    def _finish_export_common(
+        self,
+        summary: ExportSummary,
+        active_tab: int,
+        log_fn: Callable[..., None],
+        output_var: tk.StringVar,
+    ) -> None:
+        if summary.cancelled:
+            status = f"已取消：成功 {summary.succeeded}，失败 {summary.failed}"
+        else:
+            status = f"完成：成功 {summary.succeeded}，失败 {summary.failed}"
+        self.set_busy(False, status, active_tab=active_tab)
+        self.persist_tasks()
+        level = "warn" if (summary.cancelled or summary.failed) else "success"
+        log_fn(f"本次任务结束：成功 {summary.succeeded}，失败 {summary.failed}。", level=level)
+
+        if summary.cancelled:
+            if summary.succeeded > 0:
+                if messagebox.askyesno(
+                    "已取消导出",
+                    f"已完成导出 {summary.succeeded} 个，失败 {summary.failed} 个。\n\n是否打开导出文件夹？",
+                    parent=self.root,
+                ):
+                    self.open_output_folder(output_var)
+            else:
+                messagebox.showinfo(
+                    "已取消导出",
+                    f"已完成导出 {summary.succeeded} 个，失败 {summary.failed} 个。",
+                    parent=self.root,
+                )
+        elif summary.failed:
+            if summary.succeeded > 0:
+                if messagebox.askyesno(
+                    "导出完成（含失败项）",
+                    f"成功 {summary.succeeded} 个，失败 {summary.failed} 个。\n"
+                    f"可在主界面点击“重试失败项”重新导出。\n\n是否打开导出文件夹？",
+                    parent=self.root,
+                ):
+                    self.open_output_folder(output_var)
+            else:
+                messagebox.showwarning(
+                    "导出失败",
+                    f"全部 {summary.failed} 个导出失败，请查看运行记录。",
+                    parent=self.root,
+                )
+        else:
+            if messagebox.askyesno(
+                "导出完成",
+                f"已成功导出 {summary.succeeded} 个。\n\n是否立即打开导出文件夹？",
+                parent=self.root,
+            ):
+                self.open_output_folder(output_var)
+
+    def _choose_folder(
+        self,
+        target_var: tk.StringVar,
+        settings_key: str,
+        log_fn: Callable[..., None],
+        label: str,
+    ) -> None:
+        if self.busy:
+            return
+        chosen = filedialog.askdirectory(
+            parent=self.root,
+            title=f"选择{label}",
+            initialdir=target_var.get() or str(Path.home()),
+        )
+        if not chosen:
+            return
+        target_var.set(chosen)
+        self.settings[settings_key] = chosen
+        try:
+            save_settings(self.settings)
+        except Exception as exc:
+            log_fn(f"{label}无法保存：{exc}", level="error")
+        self.status_var.set(f"已更改{label}：{chosen}")
+        log_fn(f"{label}已更改为：{chosen}")
+
+    def open_output_folder(self, target_var: tk.StringVar | None = None) -> None:
+        var = target_var or self.output_var
+        output = var.get().strip()
+        if not output:
+            self.status_var.set("请先选择导出文件夹")
+            return
+        try:
+            Path(output).mkdir(parents=True, exist_ok=True)
+            os.startfile(output)
+        except Exception as exc:
+            messagebox.showerror("无法打开导出文件夹", str(exc), parent=self.root)
 
     # ------------------------------------------------------------------
     # 供电单位管理
@@ -1499,7 +2634,9 @@ class ExportApp:
                         values[1] = new_name
                         self.tasks.item(item, values=tuple(values))
             if self.selected_station_code not in self.station_name_by_code:
-                self.selected_station_code = self.station_options[0][0] if self.station_options else ""
+                self.selected_station_code = (
+                    self.station_options[0][0] if self.station_options else ""
+                )
             self.station_var.set(self.station_name_by_code.get(self.selected_station_code, ""))
             reload_rows()
             self.persist_tasks()
@@ -1587,84 +2724,13 @@ class ExportApp:
         dialog.grab_set()
 
     # ------------------------------------------------------------------
-    # 删除与清空任务
+    # 双标签页系统配置弹窗
     # ------------------------------------------------------------------
-    def delete_task(self) -> None:
+    def open_settings(self, initial_tab: int | None = None) -> None:
         if self.busy:
             return
-        selected = self.tasks.selection()
-        if not selected:
-            messagebox.showinfo("删除台区", "请先选择要删除的台区。", parent=self.root)
-            return
-        for item in selected:
-            self.row_status.pop(item, None)
-            self.tasks.delete(item)
-        self._reapply_row_tags()
-        self.update_count()
-        self._sync_action_states()
-        self.persist_tasks()
-        self.status_var.set(f"已删除 {len(selected)} 个台区任务")
+        target_tab = self._current_tab_index() if initial_tab is None else initial_tab
 
-    def clear_all_tasks(self) -> None:
-        if self.busy:
-            return
-        children = self.tasks.get_children()
-        if not children:
-            return
-        if not messagebox.askyesno(
-            "清空任务列表",
-            f"确定要清空全部 {len(children)} 个台区任务吗？",
-            parent=self.root,
-        ):
-            return
-        for item in children:
-            self.row_status.pop(item, None)
-            self.tasks.delete(item)
-        self.update_count()
-        self._sync_action_states()
-        self.persist_tasks()
-        self.status_var.set("已清空任务列表")
-        self.log("已清空任务列表。")
-
-    # ------------------------------------------------------------------
-    # 导出目录快捷操作
-    # ------------------------------------------------------------------
-    def choose_output_folder(self) -> None:
-        if self.busy:
-            return
-        chosen = filedialog.askdirectory(
-            parent=self.root,
-            title="选择导出文件夹",
-            initialdir=self.output_var.get() or str(Path.home()),
-        )
-        if not chosen:
-            return
-        self.output_var.set(chosen)
-        self.settings["output_dir"] = chosen
-        try:
-            save_settings(self.settings)
-        except Exception as exc:
-            self.log(f"导出目录无法保存：{exc}", level="error")
-        self.status_var.set(f"已更改导出目录：{chosen}")
-        self.log(f"导出目录已更改为：{chosen}")
-
-    def open_output_folder(self) -> None:
-        output = self.output_var.get().strip()
-        if not output:
-            self.status_var.set("请先选择导出文件夹")
-            return
-        try:
-            Path(output).mkdir(parents=True, exist_ok=True)
-            os.startfile(output)
-        except Exception as exc:
-            messagebox.showerror("无法打开导出文件夹", str(exc), parent=self.root)
-
-    # ------------------------------------------------------------------
-    # 系统配置弹窗
-    # ------------------------------------------------------------------
-    def open_settings(self) -> None:
-        if self.busy:
-            return
         dialog = tk.Toplevel(self.root)
         dialog.title("系统配置")
         dialog.configure(background=PALETTE["bg"])
@@ -1674,125 +2740,206 @@ class ExportApp:
         outer = ttk.Frame(dialog, style="Dialog.TFrame", padding=16)
         outer.pack(fill="both", expand=True)
 
-        card_border, frame = _make_card(outer, padding=(16, 14))
-        card_border.pack(fill="both", expand=True)
+        cfg_nb = ttk.Notebook(outer, style="Modern.TNotebook")
+        cfg_nb.pack(fill="both", expand=True)
 
-        current = self.settings.get("db", {})
-        fields = [
-            ("数据库地址", "host", current.get("host", ""), False),
-            ("端口", "port", str(current.get("port", "5432")), False),
-            ("数据库名称", "database", current.get("database", ""), False),
-            ("用户名", "user", current.get("user", ""), False),
-            ("数据库密码", "password", current.get("password", ""), True),
+        pg_page = ttk.Frame(cfg_nb, style="Dialog.TFrame", padding=(0, 8, 0, 0))
+        mysql_page = ttk.Frame(cfg_nb, style="Dialog.TFrame", padding=(0, 8, 0, 0))
+        cfg_nb.add(pg_page, text="  台区采集 · PostgreSQL  ")
+        cfg_nb.add(mysql_page, text="  旧工单 · MySQL  ")
+
+        # --- Tab 1: PostgreSQL ---
+        pg_border, pg_card = _make_card(pg_page, padding=(16, 14))
+        pg_border.pack(fill="both", expand=True)
+
+        current_pg = self.settings.get("db", {})
+        pg_fields = [
+            ("数据库地址", "host", current_pg.get("host", ""), False),
+            ("端口", "port", str(current_pg.get("port", "5432")), False),
+            ("数据库名称", "database", current_pg.get("database", ""), False),
+            ("用户名", "user", current_pg.get("user", ""), False),
+            ("数据库密码", "password", current_pg.get("password", ""), True),
         ]
-        vars_by_key: dict[str, tk.StringVar] = {}
-        entries_by_key: dict[str, ttk.Entry] = {}
-        secret_entries: list[ttk.Entry] = []
+        pg_vars: dict[str, tk.StringVar] = {}
+        pg_entries: dict[str, ttk.Entry] = {}
+        pg_secrets: list[ttk.Entry] = []
 
-        for row, (label, key, value, secret) in enumerate(fields):
-            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=5)
+        for row, (label, key, value, secret) in enumerate(pg_fields):
+            ttk.Label(pg_card, text=label).grid(row=row, column=0, sticky="w", pady=5)
             var = tk.StringVar(value=value)
-            vars_by_key[key] = var
-            entry = ttk.Entry(frame, textvariable=var, width=36, show="*" if secret else "")
+            pg_vars[key] = var
+            entry = ttk.Entry(pg_card, textvariable=var, width=36, show="*" if secret else "")
             entry.grid(row=row, column=1, padx=(12, 0), pady=5, sticky="ew")
-            entries_by_key[key] = entry
+            pg_entries[key] = entry
             if secret:
-                secret_entries.append(entry)
+                pg_secrets.append(entry)
 
-        ttk.Label(frame, text="压缩包密码").grid(row=5, column=0, sticky="w", pady=5)
+        ttk.Label(pg_card, text="压缩包密码").grid(row=5, column=0, sticky="w", pady=5)
         zip_var = tk.StringVar(value=self.settings.get("zip_password", ""))
-        zip_entry = ttk.Entry(frame, textvariable=zip_var, width=36, show="*")
+        zip_entry = ttk.Entry(pg_card, textvariable=zip_var, width=36, show="*")
         zip_entry.grid(row=5, column=1, padx=(12, 0), pady=5, sticky="ew")
-        secret_entries.append(zip_entry)
+        pg_secrets.append(zip_entry)
 
-        show_pw_var = tk.BooleanVar(value=False)
-
-        def toggle_password_visibility() -> None:
-            mask = "" if show_pw_var.get() else "*"
-            for widget in secret_entries:
-                widget.configure(show=mask)
-
-        pw_check = ttk.Checkbutton(
-            frame,
+        show_pg_pw = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            pg_card,
             text="显示数据库密码与压缩包密码",
-            variable=show_pw_var,
-            command=toggle_password_visibility,
-        )
-        pw_check.grid(row=6, column=1, sticky="w", padx=(12, 0), pady=(2, 6))
+            variable=show_pg_pw,
+            command=lambda: [
+                w.configure(show="" if show_pg_pw.get() else "*") for w in pg_secrets
+            ],
+        ).grid(row=6, column=1, sticky="w", padx=(12, 0), pady=(2, 6))
 
-        ttk.Label(frame, text="导出文件夹").grid(row=7, column=0, sticky="w", pady=5)
-        output_var = tk.StringVar(value=self.output_var.get())
-        output_row = ttk.Frame(frame, style="Card.TFrame")
-        output_row.grid(row=7, column=1, sticky="ew", padx=(12, 0), pady=5)
-        ttk.Entry(output_row, textvariable=output_var, width=28).pack(
+        ttk.Label(pg_card, text="导出文件夹").grid(row=7, column=0, sticky="w", pady=5)
+        pg_out_var = tk.StringVar(value=self.output_var.get())
+        pg_out_row = ttk.Frame(pg_card, style="Card.TFrame")
+        pg_out_row.grid(row=7, column=1, sticky="ew", padx=(12, 0), pady=5)
+        ttk.Entry(pg_out_row, textvariable=pg_out_var, width=28).pack(
             side="left", fill="x", expand=True
         )
+        ttk.Button(
+            pg_out_row,
+            text="浏览…",
+            style="Tool.TButton",
+            command=lambda: self._browse_into(dialog, pg_out_var),
+        ).pack(side="left", padx=(8, 0))
 
-        def browse_output() -> None:
-            chosen = filedialog.askdirectory(
-                parent=dialog,
-                initialdir=output_var.get() or str(Path.home()),
-            )
-            if chosen:
-                output_var.set(chosen)
+        pg_test_btn = ttk.Button(pg_card, text="测试 PostgreSQL 连接", style="Secondary.TButton")
+        pg_test_btn.grid(row=8, column=1, sticky="e", padx=(12, 0), pady=(10, 0))
 
-        ttk.Button(output_row, text="浏览…", style="Tool.TButton", command=browse_output).pack(
+        # --- Tab 2: MySQL ---
+        my_border, my_card = _make_card(mysql_page, padding=(16, 14))
+        my_border.pack(fill="both", expand=True)
+
+        current_my = self.settings.get("mysql_db", {})
+        my_fields = [
+            ("MySQL 地址", "host", current_my.get("host", ""), False),
+            ("端口", "port", str(current_my.get("port", "3306")), False),
+            ("数据库名称", "database", current_my.get("database", ""), False),
+            ("用户名", "user", current_my.get("user", ""), False),
+            ("数据库密码", "password", current_my.get("password", ""), True),
+        ]
+        my_vars: dict[str, tk.StringVar] = {}
+        my_entries: dict[str, ttk.Entry] = {}
+        my_secrets: list[ttk.Entry] = []
+
+        for row, (label, key, value, secret) in enumerate(my_fields):
+            ttk.Label(my_card, text=label).grid(row=row, column=0, sticky="w", pady=5)
+            var = tk.StringVar(value=value)
+            my_vars[key] = var
+            entry = ttk.Entry(my_card, textvariable=var, width=36, show="*" if secret else "")
+            entry.grid(row=row, column=1, padx=(12, 0), pady=5, sticky="ew")
+            my_entries[key] = entry
+            if secret:
+                my_secrets.append(entry)
+
+        ttk.Label(my_card, text="解压密码前缀").grid(row=5, column=0, sticky="w", pady=5)
+        prefix_var = tk.StringVar(
+            value=self.settings.get("old_order_zip_prefix", DEFAULT_OLD_ORDER_ZIP_PREFIX)
+        )
+        prefix_row = ttk.Frame(my_card, style="Card.TFrame")
+        prefix_row.grid(row=5, column=1, sticky="ew", padx=(12, 0), pady=5)
+        ttk.Entry(prefix_row, textvariable=prefix_var, width=14).pack(side="left")
+        ttk.Label(prefix_row, text="最终密码 = 前缀 + 工单号", style="Muted.TLabel").pack(
             side="left", padx=(8, 0)
         )
+
+        show_my_pw = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            my_card,
+            text="显示 MySQL 密码",
+            variable=show_my_pw,
+            command=lambda: [
+                w.configure(show="" if show_my_pw.get() else "*") for w in my_secrets
+            ],
+        ).grid(row=6, column=1, sticky="w", padx=(12, 0), pady=(2, 6))
+
+        ttk.Label(my_card, text="导出文件夹").grid(row=7, column=0, sticky="w", pady=5)
+        my_out_var = tk.StringVar(value=self.old_output_var.get())
+        my_out_row = ttk.Frame(my_card, style="Card.TFrame")
+        my_out_row.grid(row=7, column=1, sticky="ew", padx=(12, 0), pady=5)
+        ttk.Entry(my_out_row, textvariable=my_out_var, width=28).pack(
+            side="left", fill="x", expand=True
+        )
+        ttk.Button(
+            my_out_row,
+            text="浏览…",
+            style="Tool.TButton",
+            command=lambda: self._browse_into(dialog, my_out_var),
+        ).pack(side="left", padx=(8, 0))
+
+        my_test_btn = ttk.Button(my_card, text="测试 MySQL 连接", style="Secondary.TButton")
+        my_test_btn.grid(row=8, column=1, sticky="e", padx=(12, 0), pady=(10, 0))
+
         ttk.Label(
-            frame,
-            text="连接信息保存在当前 Windows 用户下，并由系统 DPAPI 加密。",
-            style="Muted.TLabel",
-        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            outer,
+            text="所有连接信息与密码均保存在当前 Windows 用户下，并由系统 DPAPI 加密。",
+            style="DialogMuted.TLabel",
+        ).pack(anchor="w", pady=(10, 0))
 
         buttons = ttk.Frame(outer, style="Dialog.TFrame")
-        buttons.pack(fill="x", pady=(14, 0))
-        test_button = ttk.Button(buttons, text="测试连接", style="Secondary.TButton")
-        test_button.pack(side="left")
+        buttons.pack(fill="x", pady=(12, 0))
         save_button = ttk.Button(buttons, text="保存配置", style="Primary.TButton")
         save_button.pack(side="right")
         ttk.Button(buttons, text="取消", style="Secondary.TButton", command=dialog.destroy).pack(
             side="right", padx=(0, 8)
         )
 
-        def collect_db() -> dict[str, Any]:
-            result: dict[str, Any] = {key: var.get().strip() for key, var in vars_by_key.items()}
-            result["password"] = vars_by_key["password"].get()
+        def _collect_db_section(
+            vars_map: dict[str, tk.StringVar],
+            label: str,
+            *,
+            allow_blank: bool,
+            default_port: str,
+        ) -> dict[str, Any] | None:
+            host = vars_map["host"].get().strip()
+            database = vars_map["database"].get().strip()
+            user = vars_map["user"].get().strip()
+            password = vars_map["password"].get()
+            port_str = vars_map["port"].get().strip()
+
+            if allow_blank and not any((host, database, user, password)):
+                return None
+
             try:
-                result["port"] = int(result["port"])
+                port = int(port_str or default_port)
             except ValueError:
-                raise ValueError("端口必须是数字。")
-            if not all(result.get(key) for key in ("host", "database", "user", "password")):
-                raise ValueError("请填写完整的数据库连接信息。")
-            return result
+                raise ValueError(f"{label}端口必须是数字。")
+            if not all((host, database, user, password)):
+                raise ValueError(f"请填写完整的 {label} 数据库连接信息。")
+            return {
+                "host": host,
+                "port": port,
+                "database": database,
+                "user": user,
+                "password": password,
+            }
 
-        def collect_all() -> dict[str, Any]:
-            db = collect_db()
-            if not zip_var.get():
-                raise ValueError("请填写压缩包密码。")
-            if not output_var.get().strip():
-                raise ValueError("请选择导出文件夹。")
-            return db
-
-        def test_connection() -> None:
-            try:
-                db = collect_db()
-            except ValueError as exc:
-                messagebox.showwarning("数据库信息不完整", str(exc), parent=dialog)
-                return
-            test_button.configure(state="disabled", text="测试中…")
+        def _test_db_worker(
+            btn: ttk.Button,
+            idle_text: str,
+            db_data: dict[str, Any],
+            test_fn: Callable[..., None],
+        ) -> None:
+            btn.configure(state="disabled", text="测试中…")
 
             def worker() -> None:
                 error = None
                 try:
-                    test_db_connection(db, timeout=10)
+                    test_fn(db_data, timeout=10)
                 except Exception as exc:
-                    error = redact_error(exc, [str(db["password"]), zip_var.get()])
+                    error = redact_error(
+                        exc,
+                        [
+                            str(db_data.get("password", "")),
+                            zip_var.get(),
+                        ],
+                    )
 
                 def finish() -> None:
                     if not dialog.winfo_exists():
                         return
-                    test_button.configure(state="normal", text="测试连接")
+                    btn.configure(state="normal", text=idle_text)
                     if error:
                         messagebox.showerror("连接失败", error, parent=dialog)
                     else:
@@ -1802,194 +2949,132 @@ class ExportApp:
 
             threading.Thread(target=worker, daemon=True).start()
 
+        def test_pg() -> None:
+            try:
+                db = _collect_db_section(
+                    pg_vars, "PostgreSQL", allow_blank=False, default_port="5432"
+                )
+            except ValueError as exc:
+                cfg_nb.select(0)
+                messagebox.showwarning("PostgreSQL 信息不完整", str(exc), parent=dialog)
+                return
+            assert db is not None
+            _test_db_worker(pg_test_btn, "测试 PostgreSQL 连接", db, test_db_connection)
+
+        def test_mysql() -> None:
+            try:
+                db = _collect_db_section(
+                    my_vars, "MySQL", allow_blank=False, default_port="3306"
+                )
+            except ValueError as exc:
+                cfg_nb.select(1)
+                messagebox.showwarning("MySQL 信息不完整", str(exc), parent=dialog)
+                return
+            assert db is not None
+            _test_db_worker(my_test_btn, "测试 MySQL 连接", db, test_mysql_connection)
+
         def save() -> None:
             try:
-                db = collect_all()
-                self.settings["db"] = db
+                pg_db = _collect_db_section(
+                    pg_vars, "PostgreSQL", allow_blank=True, default_port="5432"
+                )
+            except ValueError as exc:
+                cfg_nb.select(0)
+                messagebox.showerror("配置有误", str(exc), parent=dialog)
+                return
+
+            try:
+                my_db = _collect_db_section(
+                    my_vars, "MySQL", allow_blank=True, default_port="3306"
+                )
+            except ValueError as exc:
+                cfg_nb.select(1)
+                messagebox.showerror("配置有误", str(exc), parent=dialog)
+                return
+
+            if pg_db is None and my_db is None:
+                messagebox.showwarning(
+                    "请先填写配置",
+                    "请至少完整填写 PostgreSQL 或 MySQL 其中一项数据库连接信息。",
+                    parent=dialog,
+                )
+                return
+
+            if pg_db is not None and not zip_var.get():
+                cfg_nb.select(0)
+                messagebox.showwarning("配置不完整", "请填写台区采集的压缩包密码。", parent=dialog)
+                return
+            if not pg_out_var.get().strip():
+                cfg_nb.select(0)
+                messagebox.showwarning("配置不完整", "请选择台区采集导出文件夹。", parent=dialog)
+                return
+            if not my_out_var.get().strip():
+                cfg_nb.select(1)
+                messagebox.showwarning("配置不完整", "请选择旧工单导出文件夹。", parent=dialog)
+                return
+
+            try:
+                if pg_db is not None:
+                    self.settings["db"] = pg_db
+                else:
+                    self.settings.pop("db", None)
                 self.settings["zip_password"] = zip_var.get()
-                self.output_var.set(output_var.get().strip())
+                self.output_var.set(pg_out_var.get().strip())
                 self.settings["output_dir"] = self.output_var.get()
+
+                if my_db is not None:
+                    self.settings["mysql_db"] = my_db
+                else:
+                    self.settings.pop("mysql_db", None)
+                self.settings["old_order_zip_prefix"] = (
+                    prefix_var.get() or DEFAULT_OLD_ORDER_ZIP_PREFIX
+                )
+                self.old_output_var.set(my_out_var.get().strip())
+                self.settings["old_order_output_dir"] = self.old_output_var.get()
+
                 self.settings["tasks"] = self.tasks_list()
                 self.settings["stations"] = self.station_options
                 self.settings["selected_station_code"] = self.selected_station_code
+                self.settings["old_orders"] = self.old_orders_list()
                 save_settings(self.settings)
-            except (ValueError, OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError) as exc:
                 messagebox.showerror("保存失败", str(exc), parent=dialog)
                 return
+
             self.update_db_indicator()
-            self.status_var.set("配置已保存")
-            self.log("配置已保存到本机。", level="success")
+            self.status_var.set("系统配置已保存")
+            self.log("系统配置已保存到本机。", level="success")
+            self.old_log("系统配置已保存到本机。", level="success")
             dialog.destroy()
 
-        test_button.configure(command=test_connection)
+        pg_test_btn.configure(command=test_pg)
+        my_test_btn.configure(command=test_mysql)
         save_button.configure(command=save)
         dialog.bind("<Escape>", lambda _e: dialog.destroy())
         dialog.bind("<Return>", lambda _e: save())
 
+        cfg_nb.select(1 if target_tab == 1 else 0)
         center_window(dialog, self.root)
         dialog.grab_set()
 
+        focus_vars, focus_entries = (
+            (my_vars, my_entries) if target_tab == 1 else (pg_vars, pg_entries)
+        )
         for key in ("host", "port", "database", "user", "password"):
-            if not vars_by_key[key].get().strip():
-                entries_by_key[key].focus_set()
+            if not focus_vars[key].get().strip():
+                focus_entries[key].focus_set()
                 break
         else:
-            if not zip_var.get():
-                zip_entry.focus_set()
-            else:
-                entries_by_key["host"].focus_set()
+            focus_entries["host"].focus_set()
 
-    # ------------------------------------------------------------------
-    # 导出执行（全部 / 所选 / 重试失败项）
-    # ------------------------------------------------------------------
-    def start_export(self) -> None:
-        self._run_export(list(self.tasks.get_children()))
-
-    def start_export_selected(self) -> None:
-        selected = list(self.tasks.selection())
-        if not selected:
-            messagebox.showinfo("仅导出所选", "请先在列表中选择要导出的台区。", parent=self.root)
-            return
-        self._run_export(selected)
-
-    def retry_failed_tasks(self) -> None:
-        failed_items = [
-            item
-            for item in self.tasks.get_children()
-            if self.row_status.get(item) == "failed"
-        ]
-        if not failed_items:
-            self.status_var.set("当前没有失败项需要重试")
-            return
-        self._run_export(failed_items)
-
-    def _run_export(self, target_items: list[str]) -> None:
-        if self.busy:
-            return
-        if not target_items:
-            messagebox.showwarning("没有任务", "请至少添加一个台区。", parent=self.root)
-            return
-        if not self.settings.get("db", {}).get("host") or not self.settings.get("zip_password"):
-            messagebox.showinfo("需要配置", "请先填写数据库连接和压缩包密码。", parent=self.root)
-            self.open_settings()
-            return
-        output = self.output_var.get().strip()
-        if not output:
-            messagebox.showwarning("请选择文件夹", "请先选择导出文件夹。", parent=self.root)
-            return
-        try:
-            Path(output).mkdir(parents=True, exist_ok=True)
-            self.settings["output_dir"] = output
-            self.settings["stations"] = self.station_options
-            save_settings(self.settings)
-        except Exception as exc:
-            messagebox.showerror("无法使用此文件夹", str(exc), parent=self.root)
-            return
-
-        for item in target_items:
-            self._set_row_status(item, "pending")
-        tasks = self._items_to_tasks(target_items)
-        self._active_export_total = len(tasks)
-
-        self.cancel_event.clear()
-        self.set_busy(True, "正在连接数据库…", allow_cancel=True)
-        self.progress.configure(maximum=len(tasks), value=0)
-        self.progress_text_var.set(f"0 / {len(tasks)}")
-        self.log(f"开始处理 {len(tasks)} 个台区，导出位置：{output}")
-
-        db_copy = self.settings["db"].copy()
-        zip_password = str(self.settings["zip_password"])
-
-        def handle_progress(val: int) -> None:
-            self.progress.configure(value=val)
-            self.progress_text_var.set(f"{val} / {self._active_export_total}")
-
-        def handle_task_update(
-            task: dict[str, str],
-            state: str,
-            tg_name: str | None,
-            user_count: int | None,
-        ) -> None:
-            item = self._find_item_by_key(task["org"], task["tg"])
-            if not item:
-                return
-            self._set_row_status(item, state, tg_name=tg_name, user_count=user_count)
-            if state == "running":
-                self.tasks.see(item)
-            if state == "success" and (tg_name is not None or user_count is not None):
-                self.update_count()
-
-        def worker() -> None:
-            summary = export_tasks(
-                db_copy,
-                zip_password,
-                tasks,
-                output,
-                on_status=lambda text: self.post_ui(self.status_var.set, text),
-                on_log=lambda text: self.post_ui(self.log, text),
-                on_progress=lambda val: self.post_ui(handle_progress, val),
-                on_task_update=lambda task, state, tg_name, user_count: self.post_ui(
-                    handle_task_update, task, state, tg_name, user_count
-                ),
-                cancel_event=self.cancel_event,
-            )
-            self.post_ui(self.finish_export, summary)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def cancel_export(self) -> None:
-        if self.busy and not self.cancel_event.is_set():
-            self.cancel_event.set()
-            self.cancel_button.configure(state="disabled")
-            self.status_var.set("正在取消…")
-            self.log("已请求取消导出，等待当前台区处理完成…", level="warn")
-
-    def finish_export(self, summary: ExportSummary) -> None:
-        if summary.cancelled:
-            status = f"已取消：成功 {summary.succeeded}，失败 {summary.failed}"
-        else:
-            status = f"完成：成功 {summary.succeeded}，失败 {summary.failed}"
-        self.set_busy(False, status)
-        self.persist_tasks()
-        level = "warn" if (summary.cancelled or summary.failed) else "success"
-        self.log(f"本次任务结束：成功 {summary.succeeded}，失败 {summary.failed}。", level=level)
-
-        if summary.cancelled:
-            if summary.succeeded > 0:
-                if messagebox.askyesno(
-                    "已取消导出",
-                    f"已完成导出 {summary.succeeded} 个，失败 {summary.failed} 个。\n\n是否打开导出文件夹？",
-                    parent=self.root,
-                ):
-                    self.open_output_folder()
-            else:
-                messagebox.showinfo(
-                    "已取消导出",
-                    f"已完成导出 {summary.succeeded} 个，失败 {summary.failed} 个。",
-                    parent=self.root,
-                )
-        elif summary.failed:
-            if summary.succeeded > 0:
-                if messagebox.askyesno(
-                    "导出完成（含失败项）",
-                    f"成功 {summary.succeeded} 个，失败 {summary.failed} 个。\n"
-                    f"可在主界面点击“重试失败项”重新导出。\n\n是否打开导出文件夹？",
-                    parent=self.root,
-                ):
-                    self.open_output_folder()
-            else:
-                messagebox.showwarning(
-                    "导出失败",
-                    f"全部 {summary.failed} 个台区导出失败，请查看运行记录。",
-                    parent=self.root,
-                )
-        else:
-            if messagebox.askyesno(
-                "导出完成",
-                f"已成功导出 {summary.succeeded} 个台区。\n\n是否立即打开导出文件夹？",
-                parent=self.root,
-            ):
-                self.open_output_folder()
+    @staticmethod
+    def _browse_into(parent: tk.Misc, target_var: tk.StringVar) -> None:
+        chosen = filedialog.askdirectory(
+            parent=parent,
+            initialdir=target_var.get() or str(Path.home()),
+        )
+        if chosen:
+            target_var.set(chosen)
 
     def close(self) -> None:
         if self.busy:

@@ -13,6 +13,8 @@ from typing import Any
 # 保持与原版一致，确保可无缝读取已保存的 %APPDATA%\采集数据导出工具\settings.bin
 APP_NAME = "采集数据导出工具"
 
+DEFAULT_OLD_ORDER_ZIP_PREFIX = "Ztzn#"
+
 DEFAULT_STATIONS: list[tuple[str, str]] = [
     ("434010902", "麓山供电服务站"),
     ("434010510", "湘龙供电服务站"),
@@ -220,6 +222,46 @@ def normalize_tasks(
                     "tg": tg,
                     "tg_name": tg_name,
                     "user_count": user_count,
+                }
+            )
+    return result
+
+
+def normalize_old_orders(raw_orders: Any) -> list[dict[str, str]]:
+    """清洗并去重已保存的旧工单任务列表。"""
+    if not isinstance(raw_orders, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for item in raw_orders:
+        if isinstance(item, dict):
+            order_id = str(item.get("order_id", "")).strip()
+            if not order_id or order_id in seen_ids:
+                continue
+            seen_ids.add(order_id)
+            result.append(
+                {
+                    "order_id": order_id,
+                    "order_name": str(item.get("order_name") or "-").strip() or "-",
+                    "inner_trans_id": str(item.get("inner_trans_id") or "-").strip() or "-",
+                    "inner_trans_name": str(item.get("inner_trans_name") or "待刷新").strip() or "待刷新",
+                    "depart_name": str(item.get("depart_name") or "-").strip() or "-",
+                    "create_time": str(item.get("create_time") or "").strip(),
+                }
+            )
+        elif isinstance(item, str):
+            order_id = item.strip()
+            if not order_id or order_id in seen_ids:
+                continue
+            seen_ids.add(order_id)
+            result.append(
+                {
+                    "order_id": order_id,
+                    "order_name": "-",
+                    "inner_trans_id": "-",
+                    "inner_trans_name": "待刷新",
+                    "depart_name": "-",
+                    "create_time": "",
                 }
             )
     return result
