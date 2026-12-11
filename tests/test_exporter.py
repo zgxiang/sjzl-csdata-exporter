@@ -18,11 +18,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from sjzl_csdata_exporter.config import (
     DEFAULT_STATIONS,
+    append_diagnostic_log,
     normalize_old_orders,
     normalize_stations,
     normalize_tasks,
 )
 from sjzl_csdata_exporter.exporter import (
+    OperationCancelled,
     export_tasks,
     parse_tg_inputs,
     query_tg_summaries_batch,
@@ -138,6 +140,8 @@ class ExporterHelpersTest(unittest.TestCase):
     def test_infer_log_level(self) -> None:
         self.assertEqual(_infer_log_level("导出失败（01001）：timeout"), "error")
         self.assertEqual(_infer_log_level("数据库中未查到台区 01001"), "warn")
+        self.assertEqual(_infer_log_level("  · 表 pd_app_point [4/28] 查询较慢：耗时 4.2s，返回 10 行"), "warn")
+        self.assertEqual(_infer_log_level("提示：MySQL 连接已中断，下一工单将自动重连。"), "warn")
         self.assertEqual(_infer_log_level("导出成功：测试.zip"), "success")
         self.assertEqual(_infer_log_level("已载入 3 个台区任务。"), "info")
 
@@ -347,6 +351,256 @@ class ExporterHelpersTest(unittest.TestCase):
         with mock.patch("sjzl_csdata_exporter.old_order_exporter.pymysql.connect") as conn_mock:
             self.assertEqual(query_old_order_summaries({}, []), {})
             conn_mock.assert_not_called()
+
+    def test_export_old_orders_reconnects_after_timeout_and_logs_table(self) -> None:
+        import pymysql
+
+        cursor1 = mock.MagicMock()
+        last_sql_1 = [""]
+
+        def exec1(sql: str, _params: tuple[str, ...]) -> None:
+            last_sql_1[0] = sql
+            if "FROM pd_app_point " in sql:
+                raise pymysql.err.OperationalError(
+                    2013, "Lost connection to MySQL server during query (timed out)"
+                )
+
+        cursor1.execute.side_effect = exec1
+        cursor1.fetchall.side_effect = lambda: (
+            [
+                {
+                    "order_id": "ORD1",
+                    "order_name": "工单1",
+                    "inner_trans_id": "01001",
+                    "inner_trans_name": "台区1",
+                    "depart_name": "供电所1",
+                }
+            ]
+            if "FROM pd_dc_orders " in last_sql_1[0]
+            else []
+        )
+        conn1 = mock.MagicMock()
+        conn1.open = True
+        conn1.cursor.return_value.__enter__.return_value = cursor1
+
+        cursor2 = mock.MagicMock()
+        last_sql_2 = [""]
+
+        def exec2(sql: str, _params: tuple[str, ...]) -> None:
+            last_sql_2[0] = sql
+
+        cursor2.execute.side_effect = exec2
+        cursor2.fetchall.side_effect = lambda: (
+            [
+                {
+                    "order_id": "ORD2",
+                    "order_name": "工单2",
+                    "inner_trans_id": "01002",
+                    "inner_trans_name": "台区2",
+                    "depart_name": "供电所2",
+                }
+            ]
+            if "FROM pd_dc_orders " in last_sql_2[0]
+            else []
+        )
+        conn2 = mock.MagicMock()
+        conn2.open = True
+        conn2.cursor.return_value.__enter__.return_value = cursor2
+
+        logs: list[str] = []
+        updates: list[tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch(
+                "sjzl_csdata_exporter.old_order_exporter.pymysql.connect",
+                side_effect=[conn1, conn2],
+            ) as connect_mock:
+                summary = export_old_orders(
+                    {"host": "127.0.0.1", "port": 3306, "user": "u", "password": "pw", "database": "db"},
+                    [
+                        {"order_id": "ORD1", "inner_trans_name": "台区1"},
+                        {"order_id": "ORD2", "inner_trans_name": "台区2"},
+                    ],
+                    tmp,
+                    on_log=logs.append,
+                    on_task_update=lambda order, state, _m: updates.append((order["order_id"], state)),
+                )
+
+                self.assertEqual(summary.failed, 1)
+                self.assertEqual(summary.succeeded, 1)
+                self.assertFalse(summary.cancelled)
+                self.assertEqual(connect_mock.call_count, 2)
+                for call in connect_mock.call_args_list:
+                    self.assertEqual(call.kwargs["read_timeout"], 180)
+                self.assertTrue((Path(tmp) / "台区2-ORD2.zip").exists())
+
+        joined = "\n".join(logs)
+        self.assertIn("pd_app_point", joined)
+        self.assertIn("超时", joined)
+        self.assertIn("自动重连", joined)
+        self.assertEqual(
+            updates,
+            [
+                ("ORD1", "running"),
+                ("ORD1", "failed"),
+                ("ORD2", "running"),
+                ("ORD2", "success"),
+            ],
+        )
+
+    def test_export_old_orders_mid_order_cancellation(self) -> None:
+        cancel_event = threading.Event()
+        executed_sqls: list[str] = []
+        fake_cursor = mock.MagicMock()
+
+        def exec_side_effect(sql: str, _params: tuple[str, ...]) -> None:
+            executed_sqls.append(sql)
+            if "FROM pd_dc_orders_photo " in sql:
+                cancel_event.set()
+
+        fake_cursor.execute.side_effect = exec_side_effect
+        fake_cursor.fetchall.return_value = []
+        fake_conn = mock.MagicMock()
+        fake_conn.open = True
+        fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
+
+        updates: list[tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch(
+                "sjzl_csdata_exporter.old_order_exporter.pymysql.connect",
+                return_value=fake_conn,
+            ):
+                summary = export_old_orders(
+                    {"host": "127.0.0.1", "port": 3306, "user": "u", "password": "pw", "database": "db"},
+                    [
+                        {"order_id": "ORD1", "inner_trans_name": "台区1"},
+                        {"order_id": "ORD2", "inner_trans_name": "台区2"},
+                    ],
+                    tmp,
+                    on_task_update=lambda order, state, _m: updates.append((order["order_id"], state)),
+                    cancel_event=cancel_event,
+                )
+
+        self.assertTrue(summary.cancelled)
+        self.assertEqual(summary.succeeded, 0)
+        self.assertEqual(summary.failed, 0)
+        self.assertEqual(len(executed_sqls), 2)
+        self.assertEqual(
+            updates,
+            [
+                ("ORD1", "running"),
+                ("ORD1", "cancelled"),
+                ("ORD2", "cancelled"),
+            ],
+        )
+
+    def test_append_diagnostic_log_writes_and_rotates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "logs" / "app.log"
+            with mock.patch("sjzl_csdata_exporter.config.log_file_path", return_value=target):
+                for idx in range(6):
+                    append_diagnostic_log(
+                        "TG",
+                        "info",
+                        f"diagnostic entry {idx} " + ("x" * 20),
+                        max_bytes=50,
+                        backup_count=2,
+                    )
+            self.assertTrue(target.exists())
+            self.assertTrue(target.with_name("app.log.1").exists())
+            self.assertTrue(target.with_name("app.log.2").exists())
+            self.assertFalse(target.with_name("app.log.3").exists())
+            content = target.read_text(encoding="utf-8")
+            self.assertIn("[TG][INFO]", content)
+
+    def test_query_tg_summaries_batch_logs_cancel_and_error_context(self) -> None:
+        import psycopg2
+
+        fake_cursor = mock.MagicMock()
+        fake_cursor.fetchall.return_value = [{"tgNm": "测试台区"}]
+        fake_cursor.fetchone.return_value = {"userCount": 8}
+        fake_conn = mock.MagicMock()
+        fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
+
+        hooks: list[object] = []
+        logs: list[str] = []
+        with mock.patch("sjzl_csdata_exporter.exporter.psycopg2.connect", return_value=fake_conn):
+            res = query_tg_summaries_batch(
+                {"host": "10.0.0.1", "port": 5432, "database": "pg", "password": "secret"},
+                [("001", "01001")],
+                on_log=logs.append,
+                register_cancel=hooks.append,
+            )
+        self.assertEqual(res[("001", "01001")], ("测试台区", 8))
+        self.assertEqual(hooks, [fake_conn.cancel, None])
+        joined_logs = "\n".join(logs)
+        self.assertIn("PostgreSQL 已连接", joined_logs)
+        self.assertIn("台区 01001 主表查询完成", joined_logs)
+
+        # Cancellation raises OperationCancelled
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with mock.patch("sjzl_csdata_exporter.exporter.psycopg2.connect") as conn_mock:
+            with self.assertRaises(OperationCancelled):
+                query_tg_summaries_batch(
+                    {"host": "10.0.0.1"},
+                    [("001", "01001")],
+                    cancel_event=cancel_event,
+                )
+            conn_mock.assert_not_called()
+
+        # Error context includes stage and redacted error
+        err_cursor = mock.MagicMock()
+        err_cursor.execute.side_effect = psycopg2.OperationalError("timeout with pw=secret")
+        err_conn = mock.MagicMock()
+        err_conn.cursor.return_value.__enter__.return_value = err_cursor
+        hooks2: list[object] = []
+        with mock.patch("sjzl_csdata_exporter.exporter.psycopg2.connect", return_value=err_conn):
+            with self.assertRaises(RuntimeError) as ctx:
+                query_tg_summaries_batch(
+                    {"host": "10.0.0.1", "password": "secret"},
+                    [("001", "01001")],
+                    register_cancel=hooks2.append,
+                )
+        self.assertIn("查询台区主表 01001", str(ctx.exception))
+        self.assertIn("OperationalError", str(ctx.exception))
+        self.assertNotIn("secret", str(ctx.exception))
+        self.assertEqual(hooks2[-1], None)
+
+    def test_query_old_order_summaries_cancellation(self) -> None:
+        cancel_event = threading.Event()
+        fake_cursor = mock.MagicMock()
+
+        def exec_side_effect(_sql: str, _params: tuple[str, ...]) -> None:
+            cancel_event.set()
+
+        fake_cursor.execute.side_effect = exec_side_effect
+        fake_cursor.fetchall.return_value = [
+            {
+                "order_id": "ORD1",
+                "order_name": "工单1",
+                "inner_trans_id": "01001",
+                "inner_trans_name": "台区1",
+                "depart_name": "供电所1",
+            }
+        ]
+        fake_conn = mock.MagicMock()
+        fake_conn.cursor.return_value.__enter__.return_value = fake_cursor
+
+        hooks: list[object] = []
+        with mock.patch(
+            "sjzl_csdata_exporter.old_order_exporter.pymysql.connect",
+            return_value=fake_conn,
+        ):
+            with self.assertRaises(OperationCancelled):
+                query_old_order_summaries(
+                    {"host": "127.0.0.1", "port": 3306, "user": "u", "password": "pw", "database": "db"},
+                    ["ORD1", "ORD2"],
+                    cancel_event=cancel_event,
+                    register_cancel=hooks.append,
+                )
+        self.assertEqual(len(hooks), 2)
+        self.assertIsNotNone(hooks[0])
+        self.assertIsNone(hooks[1])
 
 
 if __name__ == "__main__":

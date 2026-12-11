@@ -6,6 +6,8 @@ import ctypes
 import json
 import os
 import sys
+import threading
+import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -94,6 +96,54 @@ def settings_path() -> Path:
     folder = Path(base) / APP_NAME
     folder.mkdir(parents=True, exist_ok=True)
     return folder / "settings.bin"
+
+
+def log_dir_path() -> Path:
+    folder = settings_path().parent / "logs"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def log_file_path() -> Path:
+    return log_dir_path() / "app.log"
+
+
+_LOG_LOCK = threading.Lock()
+
+
+def append_diagnostic_log(
+    channel: str,
+    level: str,
+    message: str,
+    *,
+    max_bytes: int = 2 * 1024 * 1024,
+    backup_count: int = 3,
+) -> None:
+    """线程安全地追加写入本地诊断日志，超过阈值后按 app.log.1..N 轮转。"""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    clean_msg = str(message).replace("\r", " ").replace("\n", " | ")
+    line = f"{stamp} [{channel}][{level.upper()}] {clean_msg}\n"
+    try:
+        with _LOG_LOCK:
+            path = log_file_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if max_bytes > 0 and path.exists() and path.stat().st_size >= max_bytes:
+                for idx in range(backup_count, 0, -1):
+                    src = path.with_name(f"{path.name}.{idx}" if idx > 0 else path.name)
+                    if idx == backup_count:
+                        if src.exists():
+                            src.unlink(missing_ok=True)
+                    else:
+                        dst = path.with_name(f"{path.name}.{idx + 1}")
+                        if src.exists():
+                            src.replace(dst)
+                if backup_count >= 1 and path.exists():
+                    path.replace(path.with_name(f"{path.name}.1"))
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+    except OSError:
+        pass
 
 
 class _DataBlob(ctypes.Structure):

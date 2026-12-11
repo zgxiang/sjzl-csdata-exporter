@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -15,7 +16,10 @@ from typing import Any, Callable
 from .config import (
     APP_NAME,
     DEFAULT_OLD_ORDER_ZIP_PREFIX,
+    append_diagnostic_log,
     load_settings,
+    log_dir_path,
+    log_file_path,
     normalize_old_orders,
     normalize_stations,
     normalize_tasks,
@@ -23,6 +27,7 @@ from .config import (
 )
 from .exporter import (
     ExportSummary,
+    OperationCancelled,
     export_tasks,
     parse_tg_inputs,
     query_tg_summaries,
@@ -94,7 +99,10 @@ def center_window(window: tk.Toplevel, parent: tk.Misc) -> None:
 def _infer_log_level(message: str) -> str:
     if any(token in message for token in ("失败", "错误", "未能完成", "无法保存", "异常")):
         return "error"
-    if any(token in message for token in ("未查到", "已存在", "取消", "尚未设置", "未找到", "跳过")):
+    if any(
+        token in message
+        for token in ("未查到", "已存在", "取消", "尚未设置", "未找到", "跳过", "较慢", "已中断")
+    ):
         return "warn"
     if any(token in message for token in ("导出成功", "已添加有效", "配置已保存", "已刷新")):
         return "success"
@@ -137,41 +145,9 @@ def _configure_styles(root: tk.Tk) -> None:
     # Frame 样式
     style.configure("App.TFrame", background=PALETTE["bg"])
     style.configure("Card.TFrame", background=PALETTE["surface"])
-    style.configure("Header.TFrame", background=PALETTE["surface"])
     style.configure("StatusBar.TFrame", background=PALETTE["surface"])
     style.configure("App.TPanedwindow", background=PALETTE["bg"])
     style.configure("Sash", sashthickness=8, gripcount=0)
-
-    # Notebook 标签页样式
-    style.configure(
-        "Modern.TNotebook",
-        background=PALETTE["bg"],
-        borderwidth=0,
-        tabmargins=(0, 0, 0, 6),
-    )
-    style.configure(
-        "Modern.TNotebook.Tab",
-        background=PALETTE["surface_alt"],
-        foreground=PALETTE["text_muted"],
-        bordercolor=PALETTE["border"],
-        padding=(18, 8),
-        font=("Microsoft YaHei UI", 9, "bold"),
-        focuscolor=PALETTE["bg"],
-    )
-    style.map(
-        "Modern.TNotebook.Tab",
-        background=[
-            ("selected", PALETTE["surface"]),
-            ("active", PALETTE["primary_soft"]),
-            ("disabled", PALETTE["surface_alt"]),
-        ],
-        foreground=[
-            ("selected", PALETTE["primary"]),
-            ("active", PALETTE["text"]),
-            ("disabled", PALETTE["disabled_fg"]),
-        ],
-        expand=[("selected", (0, 0, 0, 2))],
-    )
 
     # Label 样式
     style.configure(
@@ -193,19 +169,6 @@ def _configure_styles(root: tk.Tk) -> None:
         font=("Microsoft YaHei UI", 10, "bold"),
     )
     style.configure(
-        "AppTitle.TLabel",
-        background=PALETTE["surface"],
-        foreground=PALETTE["text"],
-        font=("Microsoft YaHei UI", 12, "bold"),
-    )
-    style.configure(
-        "Badge.TLabel",
-        background=PALETTE["primary_soft"],
-        foreground=PALETTE["primary"],
-        font=("Microsoft YaHei UI", 8, "bold"),
-        padding=(7, 2),
-    )
-    style.configure(
         "StatusText.TLabel",
         background=PALETTE["surface"],
         foreground=PALETTE["text"],
@@ -225,12 +188,12 @@ def _configure_styles(root: tk.Tk) -> None:
         font=("Microsoft YaHei UI", 9),
     )
     style.configure(
-        "Dialog.TCheckbutton",
-        background=PALETTE["bg"],
+        "Card.TCheckbutton",
+        background=PALETTE["surface"],
         foreground=PALETTE["text"],
         font=("Microsoft YaHei UI", 9),
     )
-    style.map("Dialog.TCheckbutton", background=[("active", PALETTE["bg"])])
+    style.map("Card.TCheckbutton", background=[("active", PALETTE["surface"])])
 
     # 主按钮（蓝色强调）
     style.configure(
@@ -426,7 +389,13 @@ class ExportApp:
         self.settings: dict[str, Any] = load_settings()
         self.busy = False
         self.cancel_event = threading.Event()
+        self._cancel_lock = threading.Lock()
+        self._active_cancel_hook: Callable[[], None] | None = None
+        self._active_op_id = 0
+        self._active_op_kind = "export"
+        self._active_op_tab = 0
         self.ui_queue: queue.Queue[tuple[Any, tuple[Any, ...]]] = queue.Queue()
+        append_diagnostic_log("SYS", "INFO", f"启动 {APP_NAME}，日志文件：{log_file_path()}")
 
         # 台区采集（PostgreSQL）状态
         self.sort_state: tuple[str | None, bool] = (None, False)
@@ -515,36 +484,70 @@ class ExportApp:
 
     def _build_ui(self) -> None:
         # ==============================================================
-        # 1. 顶部固定应用标题栏
+        # 1. 顶部一体化导航栏（左侧标签切换 + 右侧未配置提示与系统配置）
         # ==============================================================
-        header_wrap = tk.Frame(self.root, background=PALETTE["surface"])
-        header_wrap.pack(side="top", fill="x")
-        header = ttk.Frame(header_wrap, style="Header.TFrame", padding=(16, 10))
-        header.pack(fill="x")
+        topbar_wrap = tk.Frame(self.root, background=PALETTE["surface"])
+        topbar_wrap.pack(side="top", fill="x")
+        topbar = tk.Frame(topbar_wrap, background=PALETTE["surface"])
+        topbar.pack(fill="x", padx=14)
 
-        ttk.Label(header, text=APP_NAME, style="AppTitle.TLabel").pack(side="left")
-        ttk.Label(header, text="CS 专用", style="Badge.TLabel").pack(side="left", padx=(10, 0))
+        tabs_frame = tk.Frame(topbar, background=PALETTE["surface"])
+        tabs_frame.pack(side="left", fill="y")
+
+        self._active_tab_index = 0
+        self._tab_disabled: set[int] = set()
+        self._tab_items: dict[int, tuple[tk.Frame, tk.Label, tk.Frame]] = {}
+        self._tab_frames: dict[int, ttk.Frame] = {}
+
+        for idx, title in ((0, "台区采集导出"), (1, "旧工单导出")):
+            tab_wrap = tk.Frame(tabs_frame, background=PALETTE["surface"], cursor="hand2")
+            tab_wrap.pack(side="left", padx=(0, 4), fill="y")
+
+            indicator = tk.Frame(tab_wrap, height=3, background=PALETTE["surface"])
+            indicator.pack(side="bottom", fill="x")
+
+            tab_label = tk.Label(
+                tab_wrap,
+                text=title,
+                font=("Microsoft YaHei UI", 10, "bold"),
+                background=PALETTE["surface"],
+                foreground=PALETTE["text_muted"],
+                padx=16,
+                pady=10,
+                cursor="hand2",
+            )
+            tab_label.pack(side="top", fill="both", expand=True)
+
+            self._tab_items[idx] = (tab_wrap, tab_label, indicator)
+
+            for widget in (tab_wrap, tab_label, indicator):
+                widget.bind("<Button-1>", lambda _e, i=idx: self._select_tab(i))
+            for widget in (tab_wrap, tab_label):
+                widget.bind("<Enter>", lambda _e, i=idx: self._on_tab_hover(i, True))
+                widget.bind("<Leave>", lambda _e, i=idx: self._on_tab_hover(i, False))
+
+        right_controls = tk.Frame(topbar, background=PALETTE["surface"])
+        right_controls.pack(side="right", fill="y")
 
         self.settings_button = ttk.Button(
-            header,
+            right_controls,
             text="系统配置…",
             style="Secondary.TButton",
             command=lambda: self.open_settings(),
         )
-        self.settings_button.pack(side="right")
+        self.settings_button.pack(side="right", pady=6)
 
         self.db_status_label = tk.Label(
-            header,
+            right_controls,
             text="",
             font=("Microsoft YaHei UI", 9),
             padx=10,
             pady=4,
             cursor="hand2",
         )
-        self.db_status_label.pack(side="right", padx=(0, 10))
         self.db_status_label.bind("<Button-1>", lambda _e: self.open_settings())
 
-        tk.Frame(header_wrap, height=1, background=PALETTE["border"]).pack(fill="x")
+        tk.Frame(topbar_wrap, height=1, background=PALETTE["border"]).pack(fill="x")
 
         # ==============================================================
         # 2. 底部固定状态栏（最先 side="bottom" pack，绝不被挤压消失）
@@ -571,17 +574,13 @@ class ExportApp:
         body = ttk.Frame(self.root, style="App.TFrame", padding=(14, 10, 14, 10))
         body.pack(side="top", fill="both", expand=True)
 
-        self.notebook = ttk.Notebook(body, style="Modern.TNotebook")
-        self.notebook.pack(fill="both", expand=True)
-        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.update_db_indicator())
-
-        self.tg_tab = ttk.Frame(self.notebook, style="App.TFrame")
-        self.old_tab = ttk.Frame(self.notebook, style="App.TFrame")
-        self.notebook.add(self.tg_tab, text="  台区采集导出  ")
-        self.notebook.add(self.old_tab, text="  旧工单导出  ")
+        self.tg_tab = ttk.Frame(body, style="App.TFrame")
+        self.old_tab = ttk.Frame(body, style="App.TFrame")
+        self._tab_frames = {0: self.tg_tab, 1: self.old_tab}
 
         self._build_tg_tab(self.tg_tab)
         self._build_old_order_tab(self.old_tab)
+        self._select_tab(0, force=True)
 
     def _build_export_dock(
         self,
@@ -717,6 +716,12 @@ class ExportApp:
             text="复制日志",
             style="Tool.TButton",
             command=lambda: self._copy_log_widget(text_widget),
+        ).pack(side="right", padx=(0, 6))
+        ttk.Button(
+            log_header,
+            text="打开日志目录",
+            style="Tool.TButton",
+            command=self._open_log_folder,
         ).pack(side="right", padx=(0, 6))
 
         return text_widget
@@ -1194,7 +1199,14 @@ class ExportApp:
             tree.heading(col, text=label + suffix, anchor=anchor)
         return new_state
 
-    def _append_log(self, widget: tk.Text, message: str, level: str | None = None) -> None:
+    def _append_log(
+        self,
+        widget: tk.Text,
+        message: str,
+        level: str | None = None,
+        *,
+        channel: str = "UI",
+    ) -> None:
         resolved_level = level or _infer_log_level(message)
         stamp = time.strftime("%H:%M:%S")
         widget.configure(state="normal")
@@ -1202,12 +1214,39 @@ class ExportApp:
         widget.insert("end", f"{message}\n", resolved_level)
         widget.see("end")
         widget.configure(state="disabled")
+        append_diagnostic_log(channel, resolved_level, message)
 
     def log(self, message: str, level: str | None = None) -> None:
-        self._append_log(self.log_text, message, level=level)
+        self._append_log(self.log_text, message, level=level, channel="TG")
 
     def old_log(self, message: str, level: str | None = None) -> None:
-        self._append_log(self.old_log_text, message, level=level)
+        self._append_log(self.old_log_text, message, level=level, channel="OLD")
+
+    def _set_cancel_hook(self, hook: Callable[[], None] | None) -> None:
+        with self._cancel_lock:
+            self._active_cancel_hook = hook
+
+    def _trigger_cancel_hook(self) -> None:
+        with self._cancel_lock:
+            hook = self._active_cancel_hook
+        if hook is not None:
+            def _run_hook() -> None:
+                try:
+                    hook()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_run_hook, daemon=True).start()
+
+    def _open_log_folder(self) -> None:
+        try:
+            folder = log_dir_path()
+            try:
+                os.startfile(str(folder))
+            except AttributeError:
+                subprocess.Popen(["explorer", str(folder)])
+        except Exception as exc:
+            messagebox.showerror("无法打开日志目录", str(exc), parent=self.root)
 
     @staticmethod
     def _clear_log_widget(widget: tk.Text) -> None:
@@ -1282,48 +1321,80 @@ class ExportApp:
     # ------------------------------------------------------------------
     # 状态指示器与全局忙闲控制
     # ------------------------------------------------------------------
+    def _select_tab(self, index: int, *, force: bool = False) -> None:
+        if index not in self._tab_frames:
+            return
+        if not force and (
+            index == self._active_tab_index
+            or index in self._tab_disabled
+            or self.busy
+        ):
+            return
+        for idx, frame in self._tab_frames.items():
+            if idx != index and frame.winfo_manager():
+                frame.pack_forget()
+        target_frame = self._tab_frames[index]
+        if not target_frame.winfo_manager():
+            target_frame.pack(fill="both", expand=True)
+        self._active_tab_index = index
+        self._refresh_tab_styles()
+        self.update_db_indicator()
+
+    def _refresh_tab_styles(self) -> None:
+        for idx, (wrap, lbl, ind) in self._tab_items.items():
+            if idx == self._active_tab_index:
+                bg = PALETTE["surface"]
+                fg = PALETTE["primary"]
+                ind_bg = PALETTE["primary"]
+                cursor = "hand2"
+            elif idx in self._tab_disabled:
+                bg = PALETTE["surface"]
+                fg = PALETTE["disabled_fg"]
+                ind_bg = PALETTE["surface"]
+                cursor = ""
+            else:
+                bg = PALETTE["surface"]
+                fg = PALETTE["text_muted"]
+                ind_bg = PALETTE["surface"]
+                cursor = "hand2"
+            wrap.configure(background=bg, cursor=cursor)
+            lbl.configure(background=bg, foreground=fg, cursor=cursor)
+            ind.configure(background=ind_bg, cursor=cursor)
+
+    def _on_tab_hover(self, index: int, entering: bool) -> None:
+        if (
+            index == self._active_tab_index
+            or index in self._tab_disabled
+            or self.busy
+        ):
+            return
+        if entering:
+            wrap, lbl, ind = self._tab_items[index]
+            wrap.configure(background=PALETTE["surface_alt"])
+            lbl.configure(background=PALETTE["surface_alt"], foreground=PALETTE["text"])
+            ind.configure(background=PALETTE["surface_alt"])
+        else:
+            self._refresh_tab_styles()
+
     def _current_tab_index(self) -> int:
-        try:
-            return int(self.notebook.index(self.notebook.select()))
-        except Exception:
-            return 0
+        return self._active_tab_index
 
     def update_db_indicator(self) -> None:
-        tab_idx = self._current_tab_index()
-        if tab_idx == 1:
-            mysql_db = self.settings.get("mysql_db", {})
-            host = str(mysql_db.get("host", "")).strip()
-            port = str(mysql_db.get("port", "")).strip()
-            if host:
-                addr = f"{host}:{port}" if port else host
-                self.db_status_label.configure(
-                    text=f"● MySQL 数据库：{addr}",
-                    foreground=PALETTE["success"],
-                    background=PALETTE["success_bg"],
-                )
-            else:
-                self.db_status_label.configure(
-                    text="● 未配置 MySQL（点击配置）",
-                    foreground=PALETTE["error"],
-                    background=PALETTE["error_bg"],
-                )
-        else:
-            db = self.settings.get("db", {})
-            host = str(db.get("host", "")).strip()
-            port = str(db.get("port", "")).strip()
-            if host:
-                addr = f"{host}:{port}" if port else host
-                self.db_status_label.configure(
-                    text=f"● PG 数据库：{addr}",
-                    foreground=PALETTE["success"],
-                    background=PALETTE["success_bg"],
-                )
-            else:
-                self.db_status_label.configure(
-                    text="● 未配置 PG 数据库（点击配置）",
-                    foreground=PALETTE["error"],
-                    background=PALETTE["error_bg"],
-                )
+        section = "mysql_db" if self._current_tab_index() == 1 else "db"
+        host = str(self.settings.get(section, {}).get("host", "")).strip()
+
+        if host:
+            if self.db_status_label.winfo_manager():
+                self.db_status_label.pack_forget()
+            return
+
+        self.db_status_label.configure(
+            text="未配置连接库",
+            foreground=PALETTE["error"],
+            background=PALETTE["error_bg"],
+        )
+        if not self.db_status_label.winfo_manager():
+            self.db_status_label.pack(side="right", padx=(0, 10), pady=6)
 
     def _sync_action_states(self) -> None:
         if self.busy:
@@ -1360,15 +1431,21 @@ class ExportApp:
         *,
         allow_cancel: bool = False,
         active_tab: int | None = None,
+        cancel_label: str = "取消导出",
     ) -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
         tab_idx = self._current_tab_index() if active_tab is None else active_tab
+        if not busy:
+            self._set_cancel_hook(None)
 
         # 锁定非活动标签页切换，防止并发修改或状态混乱
-        for idx in (0, 1):
-            if idx != tab_idx:
-                self.notebook.tab(idx, state="disabled" if busy else "normal")
+        if busy:
+            self._tab_disabled = {idx for idx in self._tab_frames if idx != tab_idx}
+        else:
+            self._tab_disabled.clear()
+        self._refresh_tab_styles()
+        self.db_status_label.configure(cursor="" if busy else "hand2")
 
         self.settings_button.configure(state=state)
 
@@ -1388,9 +1465,10 @@ class ExportApp:
         ):
             widget.configure(state=state)
         self.station_combo.configure(state="disabled" if busy else "readonly")
-        self.cancel_button.configure(
-            state="normal" if (busy and allow_cancel and tab_idx == 0) else "disabled"
-        )
+        if busy and allow_cancel and tab_idx == 0:
+            self.cancel_button.configure(text=cancel_label, state="normal")
+        else:
+            self.cancel_button.configure(text="取消导出", state="disabled")
 
         # Tab 2 控件
         for widget in (
@@ -1406,9 +1484,10 @@ class ExportApp:
             self.old_order_entry,
         ):
             widget.configure(state=state)
-        self.old_cancel_button.configure(
-            state="normal" if (busy and allow_cancel and tab_idx == 1) else "disabled"
-        )
+        if busy and allow_cancel and tab_idx == 1:
+            self.old_cancel_button.configure(text=cancel_label, state="normal")
+        else:
+            self.old_cancel_button.configure(text="取消导出", state="disabled")
 
         self.status_var.set(status)
         if not busy:
@@ -1557,22 +1636,50 @@ class ExportApp:
             self.status_var.set("输入的台区均已在导出任务列表中")
             return
 
-        self.set_busy(True, f"正在验证台区（共 {len(to_query)} 个）…", active_tab=0)
+        self.cancel_event.clear()
+        self._active_op_id += 1
+        op_id = self._active_op_id
+        self._active_op_kind = "query"
+        self._active_op_tab = 0
+        self.set_busy(
+            True,
+            f"正在验证台区（共 {len(to_query)} 个）…",
+            allow_cancel=True,
+            active_tab=0,
+            cancel_label="取消查询",
+        )
+        self.log(
+            f"开始验证 {len(to_query)} 个台区（{org_name}，单位 {org}）：{', '.join(to_query[:10])}{'…' if len(to_query) > 10 else ''}"
+        )
+        db_copy = self.settings["db"].copy()
 
         def worker() -> None:
             error = None
+            cancelled = False
             records: dict[str, tuple[str, int] | None] = {}
             try:
-                records = query_tg_summaries(self.settings["db"], org, to_query)
+                records = query_tg_summaries(
+                    db_copy,
+                    org,
+                    to_query,
+                    on_log=lambda text: self.post_ui(self.log, text),
+                    on_status=lambda text: self.post_ui(self.status_var.set, text),
+                    cancel_event=self.cancel_event,
+                    register_cancel=self._set_cancel_hook,
+                )
+            except OperationCancelled:
+                cancelled = True
             except Exception as exc:
                 error = redact_error(
                     exc,
                     [
-                        str(self.settings["db"].get("password", "")),
+                        str(db_copy.get("password", "")),
                         str(self.settings.get("zip_password", "")),
                     ],
                 )
-            self.post_ui(finish_add, org, org_name, to_query, records, error, skipped_dup)
+            self.post_ui(
+                finish_add, org, org_name, to_query, records, error, cancelled, skipped_dup
+            )
 
         def finish_add(
             code: str,
@@ -1580,9 +1687,16 @@ class ExportApp:
             queried: list[str],
             records: dict[str, tuple[str, int] | None],
             error: str | None,
+            cancelled: bool,
             dup_count: int,
         ) -> None:
+            if op_id != self._active_op_id:
+                return
             self.set_busy(False, "就绪", active_tab=0)
+            if cancelled:
+                self.status_var.set("查询已取消")
+                self.log("台区查询已取消。", level="warn")
+                return
             if error:
                 self.status_var.set("查询失败，未添加；详情见运行记录")
                 self.log(f"台区查询失败，未添加：{error}", level="error")
@@ -1805,14 +1919,36 @@ class ExportApp:
             item_by_pair[pair] = item
 
         scope_text = "所选" if self.tasks.selection() else "全部"
-        self.set_busy(True, f"正在刷新{scope_text}台区信息（{len(pairs)} 个）…", active_tab=0)
+        self.cancel_event.clear()
+        self._active_op_id += 1
+        op_id = self._active_op_id
+        self._active_op_kind = "query"
+        self._active_op_tab = 0
+        self.set_busy(
+            True,
+            f"正在刷新{scope_text}台区信息（{len(pairs)} 个）…",
+            allow_cancel=True,
+            active_tab=0,
+            cancel_label="取消查询",
+        )
+        self.log(f"开始刷新{scope_text} {len(pairs)} 个台区信息…")
         db_copy = self.settings["db"].copy()
 
         def worker() -> None:
             error = None
+            cancelled = False
             records: dict[tuple[str, str], tuple[str, int] | None] = {}
             try:
-                records = query_tg_summaries_batch(db_copy, pairs)
+                records = query_tg_summaries_batch(
+                    db_copy,
+                    pairs,
+                    on_log=lambda text: self.post_ui(self.log, text),
+                    on_status=lambda text: self.post_ui(self.status_var.set, text),
+                    cancel_event=self.cancel_event,
+                    register_cancel=self._set_cancel_hook,
+                )
+            except OperationCancelled:
+                cancelled = True
             except Exception as exc:
                 error = redact_error(
                     exc,
@@ -1821,14 +1957,21 @@ class ExportApp:
                         str(self.settings.get("zip_password", "")),
                     ],
                 )
-            self.post_ui(finish_refresh, pairs, records, error)
+            self.post_ui(finish_refresh, pairs, records, error, cancelled)
 
         def finish_refresh(
             queried_pairs: list[tuple[str, str]],
             records: dict[tuple[str, str], tuple[str, int] | None],
             error: str | None,
+            cancelled: bool,
         ) -> None:
+            if op_id != self._active_op_id:
+                return
             self.set_busy(False, "就绪", active_tab=0)
+            if cancelled:
+                self.status_var.set("查询已取消")
+                self.log("台区刷新查询已取消。", level="warn")
+                return
             if error:
                 self.status_var.set("刷新失败；详情见运行记录")
                 self.log(f"刷新台区信息失败：{error}", level="error")
@@ -1953,6 +2096,9 @@ class ExportApp:
         self._active_export_total = len(tasks)
 
         self.cancel_event.clear()
+        self._active_op_id += 1
+        self._active_op_kind = "export"
+        self._active_op_tab = 0
         self.set_busy(True, "正在连接 PostgreSQL 数据库…", allow_cancel=True, active_tab=0)
         self.progress.configure(maximum=len(tasks), value=0)
         self.progress_text_var.set(f"0 / {len(tasks)}")
@@ -2000,6 +2146,7 @@ class ExportApp:
                     handle_task_update, task, state, tg_name, user_count
                 ),
                 cancel_event=self.cancel_event,
+                register_cancel=self._set_cancel_hook,
             )
             self.post_ui(self._finish_export_common, summary, 0, self.log, self.output_var)
 
@@ -2115,25 +2262,56 @@ class ExportApp:
             self.status_var.set("输入的工单均已在导出任务列表中")
             return
 
-        self.set_busy(True, f"正在验证旧工单（共 {len(to_query)} 个）…", active_tab=1)
+        self.cancel_event.clear()
+        self._active_op_id += 1
+        op_id = self._active_op_id
+        self._active_op_kind = "query"
+        self._active_op_tab = 1
+        self.set_busy(
+            True,
+            f"正在验证旧工单（共 {len(to_query)} 个）…",
+            allow_cancel=True,
+            active_tab=1,
+            cancel_label="取消查询",
+        )
+        self.old_log(
+            f"开始验证 {len(to_query)} 个旧工单：{', '.join(to_query[:10])}{'…' if len(to_query) > 10 else ''}"
+        )
         mysql_copy = mysql_db.copy()
 
         def worker() -> None:
             error = None
+            cancelled = False
             records: dict[str, dict[str, str] | None] = {}
             try:
-                records = query_old_order_summaries(mysql_copy, to_query)
+                records = query_old_order_summaries(
+                    mysql_copy,
+                    to_query,
+                    on_log=lambda text: self.post_ui(self.old_log, text),
+                    on_status=lambda text: self.post_ui(self.status_var.set, text),
+                    cancel_event=self.cancel_event,
+                    register_cancel=self._set_cancel_hook,
+                )
+            except OperationCancelled:
+                cancelled = True
             except Exception as exc:
                 error = redact_error(exc, [str(mysql_copy.get("password", ""))])
-            self.post_ui(finish_add, to_query, records, error, skipped_dup)
+            self.post_ui(finish_add, to_query, records, error, cancelled, skipped_dup)
 
         def finish_add(
             queried: list[str],
             records: dict[str, dict[str, str] | None],
             error: str | None,
+            cancelled: bool,
             dup_count: int,
         ) -> None:
+            if op_id != self._active_op_id:
+                return
             self.set_busy(False, "就绪", active_tab=1)
+            if cancelled:
+                self.status_var.set("查询已取消")
+                self.old_log("旧工单查询已取消。", level="warn")
+                return
             if error:
                 self.status_var.set("旧工单查询失败，未添加；详情见运行记录")
                 self.old_log(f"旧工单查询失败，未添加：{error}", level="error")
@@ -2218,24 +2396,53 @@ class ExportApp:
         item_by_id = dict(zip(order_ids, target_items))
 
         scope_text = "所选" if self.old_orders.selection() else "全部"
-        self.set_busy(True, f"正在刷新{scope_text}旧工单信息（{len(order_ids)} 个）…", active_tab=1)
+        self.cancel_event.clear()
+        self._active_op_id += 1
+        op_id = self._active_op_id
+        self._active_op_kind = "query"
+        self._active_op_tab = 1
+        self.set_busy(
+            True,
+            f"正在刷新{scope_text}旧工单信息（{len(order_ids)} 个）…",
+            allow_cancel=True,
+            active_tab=1,
+            cancel_label="取消查询",
+        )
+        self.old_log(f"开始刷新{scope_text} {len(order_ids)} 个旧工单信息…")
         mysql_copy = mysql_db.copy()
 
         def worker() -> None:
             error = None
+            cancelled = False
             records: dict[str, dict[str, str] | None] = {}
             try:
-                records = query_old_order_summaries(mysql_copy, order_ids)
+                records = query_old_order_summaries(
+                    mysql_copy,
+                    order_ids,
+                    on_log=lambda text: self.post_ui(self.old_log, text),
+                    on_status=lambda text: self.post_ui(self.status_var.set, text),
+                    cancel_event=self.cancel_event,
+                    register_cancel=self._set_cancel_hook,
+                )
+            except OperationCancelled:
+                cancelled = True
             except Exception as exc:
                 error = redact_error(exc, [str(mysql_copy.get("password", ""))])
-            self.post_ui(finish_refresh, order_ids, records, error)
+            self.post_ui(finish_refresh, order_ids, records, error, cancelled)
 
         def finish_refresh(
             queried_ids: list[str],
             records: dict[str, dict[str, str] | None],
             error: str | None,
+            cancelled: bool,
         ) -> None:
+            if op_id != self._active_op_id:
+                return
             self.set_busy(False, "就绪", active_tab=1)
+            if cancelled:
+                self.status_var.set("查询已取消")
+                self.old_log("旧工单刷新查询已取消。", level="warn")
+                return
             if error:
                 self.status_var.set("刷新旧工单失败；详情见运行记录")
                 self.old_log(f"刷新旧工单信息失败：{error}", level="error")
@@ -2364,6 +2571,9 @@ class ExportApp:
         self._active_old_export_total = len(orders)
 
         self.cancel_event.clear()
+        self._active_op_id += 1
+        self._active_op_kind = "export"
+        self._active_op_tab = 1
         self.set_busy(True, "正在连接 MySQL 数据库…", allow_cancel=True, active_tab=1)
         self.old_progress.configure(maximum=len(orders), value=0)
         self.old_progress_text_var.set(f"0 / {len(orders)}")
@@ -2411,6 +2621,7 @@ class ExportApp:
                     handle_task_update, order, state, meta
                 ),
                 cancel_event=self.cancel_event,
+                register_cancel=self._set_cancel_hook,
             )
             self.post_ui(
                 self._finish_export_common, summary, 1, self.old_log, self.old_output_var
@@ -2426,12 +2637,42 @@ class ExportApp:
             self.cancel_event.set()
             self.cancel_button.configure(state="disabled")
             self.old_cancel_button.configure(state="disabled")
-            self.status_var.set("正在取消…")
-            msg = "已请求取消导出，等待当前任务处理完成…"
-            if self._current_tab_index() == 1:
-                self.old_log(msg, level="warn")
+            self._trigger_cancel_hook()
+            if self._active_op_kind == "query":
+                self.status_var.set("正在取消查询…")
+                msg = "已请求取消查询，正在中止数据库请求…"
+                target_tab = self._active_op_tab
+                if target_tab == 1:
+                    self.old_log(msg, level="warn")
+                else:
+                    self.log(msg, level="warn")
+
+                cancel_op_id = self._active_op_id
+
+                def _force_unlock() -> None:
+                    if self.busy and self._active_op_id == cancel_op_id:
+                        self._active_op_id += 1
+                        self.set_busy(
+                            False,
+                            "已强制取消（后台连接超时未响应）",
+                            active_tab=target_tab,
+                        )
+                        warn_msg = (
+                            f"后台数据库连接超过 3 秒仍未响应，已强制解除界面锁定；排查日志见：{log_file_path()}"
+                        )
+                        if target_tab == 1:
+                            self.old_log(warn_msg, level="warn")
+                        else:
+                            self.log(warn_msg, level="warn")
+
+                self.root.after(3000, _force_unlock)
             else:
-                self.log(msg, level="warn")
+                self.status_var.set("正在取消…")
+                msg = "已请求取消导出，等待当前任务处理完成…"
+                if self._current_tab_index() == 1:
+                    self.old_log(msg, level="warn")
+                else:
+                    self.log(msg, level="warn")
 
     def _finish_export_common(
         self,
@@ -2737,20 +2978,49 @@ class ExportApp:
         dialog.transient(self.root)
         dialog.resizable(False, False)
 
+        cfg_topbar_wrap = tk.Frame(dialog, background=PALETTE["surface"])
+        cfg_topbar_wrap.pack(side="top", fill="x")
+        cfg_tabs = tk.Frame(cfg_topbar_wrap, background=PALETTE["surface"])
+        cfg_tabs.pack(fill="x", padx=16)
+
+        cfg_active_tab = [0]
+        cfg_tab_items: dict[int, tuple[tk.Frame, tk.Label, tk.Frame]] = {}
+
+        for idx, title in ((0, "台区采集 · PostgreSQL"), (1, "旧工单 · MySQL")):
+            tab_wrap = tk.Frame(cfg_tabs, background=PALETTE["surface"], cursor="hand2")
+            tab_wrap.pack(side="left", padx=(0, 4), fill="y")
+
+            indicator = tk.Frame(tab_wrap, height=3, background=PALETTE["surface"])
+            indicator.pack(side="bottom", fill="x")
+
+            tab_label = tk.Label(
+                tab_wrap,
+                text=title,
+                font=("Microsoft YaHei UI", 10, "bold"),
+                background=PALETTE["surface"],
+                foreground=PALETTE["text_muted"],
+                padx=14,
+                pady=10,
+                cursor="hand2",
+            )
+            tab_label.pack(side="top", fill="both", expand=True)
+
+            cfg_tab_items[idx] = (tab_wrap, tab_label, indicator)
+
+        tk.Frame(cfg_topbar_wrap, height=1, background=PALETTE["border"]).pack(fill="x")
+
         outer = ttk.Frame(dialog, style="Dialog.TFrame", padding=16)
-        outer.pack(fill="both", expand=True)
+        outer.pack(side="top", fill="both", expand=True)
 
-        cfg_nb = ttk.Notebook(outer, style="Modern.TNotebook")
-        cfg_nb.pack(fill="both", expand=True)
-
-        pg_page = ttk.Frame(cfg_nb, style="Dialog.TFrame", padding=(0, 8, 0, 0))
-        mysql_page = ttk.Frame(cfg_nb, style="Dialog.TFrame", padding=(0, 8, 0, 0))
-        cfg_nb.add(pg_page, text="  台区采集 · PostgreSQL  ")
-        cfg_nb.add(mysql_page, text="  旧工单 · MySQL  ")
+        cfg_body = ttk.Frame(outer, style="Dialog.TFrame")
+        cfg_body.pack(fill="both", expand=True)
+        cfg_body.columnconfigure(0, weight=1)
+        cfg_body.rowconfigure(0, weight=1)
 
         # --- Tab 1: PostgreSQL ---
-        pg_border, pg_card = _make_card(pg_page, padding=(16, 14))
-        pg_border.pack(fill="both", expand=True)
+        pg_border, pg_card = _make_card(cfg_body, padding=(16, 14))
+        pg_border.grid(row=0, column=0, sticky="nsew")
+        pg_card.columnconfigure(1, weight=1)
 
         current_pg = self.settings.get("db", {})
         pg_fields = [
@@ -2785,6 +3055,7 @@ class ExportApp:
             pg_card,
             text="显示数据库密码与压缩包密码",
             variable=show_pg_pw,
+            style="Card.TCheckbutton",
             command=lambda: [
                 w.configure(show="" if show_pg_pw.get() else "*") for w in pg_secrets
             ],
@@ -2808,8 +3079,9 @@ class ExportApp:
         pg_test_btn.grid(row=8, column=1, sticky="e", padx=(12, 0), pady=(10, 0))
 
         # --- Tab 2: MySQL ---
-        my_border, my_card = _make_card(mysql_page, padding=(16, 14))
-        my_border.pack(fill="both", expand=True)
+        my_border, my_card = _make_card(cfg_body, padding=(16, 14))
+        my_border.grid(row=0, column=0, sticky="nsew")
+        my_card.columnconfigure(1, weight=1)
 
         current_my = self.settings.get("mysql_db", {})
         my_fields = [
@@ -2849,6 +3121,7 @@ class ExportApp:
             my_card,
             text="显示 MySQL 密码",
             variable=show_my_pw,
+            style="Card.TCheckbutton",
             command=lambda: [
                 w.configure(show="" if show_my_pw.get() else "*") for w in my_secrets
             ],
@@ -2884,6 +3157,45 @@ class ExportApp:
         ttk.Button(buttons, text="取消", style="Secondary.TButton", command=dialog.destroy).pack(
             side="right", padx=(0, 8)
         )
+
+        cfg_pages = {0: pg_border, 1: my_border}
+
+        def refresh_cfg_tab_styles() -> None:
+            for idx, (wrap, lbl, ind) in cfg_tab_items.items():
+                if idx == cfg_active_tab[0]:
+                    fg = PALETTE["primary"]
+                    ind_bg = PALETTE["primary"]
+                else:
+                    fg = PALETTE["text_muted"]
+                    ind_bg = PALETTE["surface"]
+                wrap.configure(background=PALETTE["surface"])
+                lbl.configure(background=PALETTE["surface"], foreground=fg)
+                ind.configure(background=ind_bg)
+
+        def select_cfg_tab(index: int) -> None:
+            if index not in cfg_pages:
+                return
+            cfg_active_tab[0] = index
+            cfg_pages[index].tkraise()
+            refresh_cfg_tab_styles()
+
+        def on_cfg_tab_hover(index: int, entering: bool) -> None:
+            if index == cfg_active_tab[0]:
+                return
+            if entering:
+                wrap, lbl, ind = cfg_tab_items[index]
+                wrap.configure(background=PALETTE["surface_alt"])
+                lbl.configure(background=PALETTE["surface_alt"], foreground=PALETTE["text"])
+                ind.configure(background=PALETTE["surface_alt"])
+            else:
+                refresh_cfg_tab_styles()
+
+        for idx, (wrap, lbl, ind) in cfg_tab_items.items():
+            for widget in (wrap, lbl, ind):
+                widget.bind("<Button-1>", lambda _e, i=idx: select_cfg_tab(i))
+            for widget in (wrap, lbl):
+                widget.bind("<Enter>", lambda _e, i=idx: on_cfg_tab_hover(i, True))
+                widget.bind("<Leave>", lambda _e, i=idx: on_cfg_tab_hover(i, False))
 
         def _collect_db_section(
             vars_map: dict[str, tk.StringVar],
@@ -2955,7 +3267,7 @@ class ExportApp:
                     pg_vars, "PostgreSQL", allow_blank=False, default_port="5432"
                 )
             except ValueError as exc:
-                cfg_nb.select(0)
+                select_cfg_tab(0)
                 messagebox.showwarning("PostgreSQL 信息不完整", str(exc), parent=dialog)
                 return
             assert db is not None
@@ -2967,7 +3279,7 @@ class ExportApp:
                     my_vars, "MySQL", allow_blank=False, default_port="3306"
                 )
             except ValueError as exc:
-                cfg_nb.select(1)
+                select_cfg_tab(1)
                 messagebox.showwarning("MySQL 信息不完整", str(exc), parent=dialog)
                 return
             assert db is not None
@@ -2979,7 +3291,7 @@ class ExportApp:
                     pg_vars, "PostgreSQL", allow_blank=True, default_port="5432"
                 )
             except ValueError as exc:
-                cfg_nb.select(0)
+                select_cfg_tab(0)
                 messagebox.showerror("配置有误", str(exc), parent=dialog)
                 return
 
@@ -2988,7 +3300,7 @@ class ExportApp:
                     my_vars, "MySQL", allow_blank=True, default_port="3306"
                 )
             except ValueError as exc:
-                cfg_nb.select(1)
+                select_cfg_tab(1)
                 messagebox.showerror("配置有误", str(exc), parent=dialog)
                 return
 
@@ -3001,15 +3313,15 @@ class ExportApp:
                 return
 
             if pg_db is not None and not zip_var.get():
-                cfg_nb.select(0)
+                select_cfg_tab(0)
                 messagebox.showwarning("配置不完整", "请填写台区采集的压缩包密码。", parent=dialog)
                 return
             if not pg_out_var.get().strip():
-                cfg_nb.select(0)
+                select_cfg_tab(0)
                 messagebox.showwarning("配置不完整", "请选择台区采集导出文件夹。", parent=dialog)
                 return
             if not my_out_var.get().strip():
-                cfg_nb.select(1)
+                select_cfg_tab(1)
                 messagebox.showwarning("配置不完整", "请选择旧工单导出文件夹。", parent=dialog)
                 return
 
@@ -3053,7 +3365,7 @@ class ExportApp:
         dialog.bind("<Escape>", lambda _e: dialog.destroy())
         dialog.bind("<Return>", lambda _e: save())
 
-        cfg_nb.select(1 if target_tab == 1 else 0)
+        select_cfg_tab(1 if target_tab == 1 else 0)
         center_window(dialog, self.root)
         dialog.grab_set()
 
@@ -3078,7 +3390,17 @@ class ExportApp:
 
     def close(self) -> None:
         if self.busy:
-            messagebox.showinfo("任务进行中", "请等当前数据库操作完成后再关闭工具。", parent=self.root)
+            if not messagebox.askyesno(
+                "任务进行中",
+                "当前仍有数据库操作正在进行，强制退出将立即中止当前操作。\n\n确定要强制退出吗？",
+                icon="warning",
+                parent=self.root,
+            ):
+                return
+            self.cancel_event.set()
+            self._trigger_cancel_hook()
+            append_diagnostic_log("SYS", "WARN", "用户在数据库操作进行中强制退出工具")
+            self.root.destroy()
             return
         if not messagebox.askyesno(
             "确认退出",
