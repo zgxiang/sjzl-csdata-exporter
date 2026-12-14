@@ -20,9 +20,7 @@ from .config import (
     load_settings,
     log_dir_path,
     log_file_path,
-    normalize_old_orders,
     normalize_stations,
-    normalize_tasks,
     save_settings,
 )
 from .exporter import (
@@ -437,46 +435,16 @@ class ExportApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(50, self.process_ui_queue)
 
-        # 载入台区采集任务
-        initial_tasks = normalize_tasks(self.settings.get("tasks"), self.station_name_by_code)
-        for task in initial_tasks:
-            self._insert_tree_row(
-                self.tasks,
-                self.row_status,
-                (
-                    task["org"],
-                    task["org_name"],
-                    task["tg"],
-                    task["tg_name"],
-                    task["user_count"],
-                ),
-                "pending",
-            )
-        self._reapply_tree_tags(self.tasks, self.row_status)
+        # 每次启动保持空列表，清理历史残留的任务清单缓存
+        self.settings.pop("tasks", None)
+        self.settings.pop("old_orders", None)
+
         self.update_count()
-
-        # 载入旧工单任务
-        initial_old_orders = normalize_old_orders(self.settings.get("old_orders"))
-        for order in initial_old_orders:
-            self._insert_tree_row(
-                self.old_orders,
-                self.old_row_status,
-                (
-                    order["order_id"],
-                    order["inner_trans_name"],
-                    order["inner_trans_id"],
-                    order["depart_name"],
-                    order["order_name"],
-                ),
-                "pending",
-            )
-        self._reapply_tree_tags(self.old_orders, self.old_row_status)
         self.update_old_count()
-
         self.update_db_indicator()
         self._sync_action_states()
-        self.log(f"已载入 {len(initial_tasks)} 个台区任务。")
-        self.old_log(f"已载入 {len(initial_old_orders)} 个旧工单任务。")
+        self.log("就绪：请添加或批量导入需要导出的台区。")
+        self.old_log("就绪：请添加或批量导入需要导出的旧工单。")
 
         if not self.settings.get("db", {}).get("host"):
             self.status_var.set("首次使用：请先点击右上角“系统配置”完成数据库连接设置")
@@ -1569,11 +1537,11 @@ class ExportApp:
         finally:
             self.context_menu.grab_release()
 
-    def persist_tasks(self) -> None:
-        self.settings["tasks"] = self.tasks_list()
+    def persist_stations(self) -> None:
         self.settings["stations"] = self.station_options
         self.settings["selected_station_code"] = self.selected_station_code
-        self.settings["old_orders"] = self.old_orders_list()
+        self.settings.pop("tasks", None)
+        self.settings.pop("old_orders", None)
         try:
             save_settings(self.settings)
         except Exception as exc:
@@ -1732,7 +1700,6 @@ class ExportApp:
                     self.tasks.see(last_item)
                 self.update_count()
                 self._sync_action_states()
-                self.persist_tasks()
                 if clear_entry:
                     self.tg_var.set("")
                     self.tg_entry.focus_set()
@@ -1797,9 +1764,10 @@ class ExportApp:
             highlightthickness=1,
             bd=0,
         )
-        text_wrap.pack(fill="both", expand=True)
         text_box = tk.Text(
             text_wrap,
+            height=10,
+            width=48,
             wrap="word",
             font=("Consolas", 10),
             background="#FFFFFF",
@@ -1857,12 +1825,9 @@ class ExportApp:
             dialog.destroy()
             on_submit(chosen_station, raw)
 
-        footer = ttk.Frame(frame, style="Dialog.TFrame")
-        footer.pack(fill="x", pady=(10, 0))
-        ttk.Label(footer, textvariable=count_var, style="DialogMuted.TLabel").pack(side="left")
-
+        # 先固定底部按钮栏与计数栏，再让多行输入框填充剩余空间，避免高 DPI 下被挤出视口
         btns = ttk.Frame(frame, style="Dialog.TFrame")
-        btns.pack(fill="x", pady=(10, 0))
+        btns.pack(side="bottom", fill="x", pady=(10, 0))
         ttk.Button(
             btns, text="从文件导入…", style="Secondary.TButton", command=load_from_file
         ).pack(side="left")
@@ -1879,7 +1844,14 @@ class ExportApp:
             side="right", padx=(0, 8)
         )
 
+        footer = ttk.Frame(frame, style="Dialog.TFrame")
+        footer.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Label(footer, textvariable=count_var, style="DialogMuted.TLabel").pack(side="left")
+
+        text_wrap.pack(side="top", fill="both", expand=True)
+
         dialog.bind("<Escape>", lambda _e: dialog.destroy())
+        dialog.bind("<Control-Return>", lambda _e: submit())
         center_window(dialog, self.root)
         dialog.grab_set()
         text_box.focus_set()
@@ -2000,7 +1972,6 @@ class ExportApp:
                     self.log(f"刷新时未查到台区 {pair[1]}（单位 {pair[0]}）。", level="warn")
 
             self.update_count()
-            self.persist_tasks()
             msg = f"已刷新 {updated} 个台区信息"
             if missing:
                 msg += f"，未查到 {missing} 个"
@@ -2022,7 +1993,6 @@ class ExportApp:
         self._reapply_tree_tags(self.tasks, self.row_status)
         self.update_count()
         self._sync_action_states()
-        self.persist_tasks()
         self.status_var.set(f"已删除 {len(selected)} 个台区任务")
 
     def clear_all_tasks(self) -> None:
@@ -2042,7 +2012,6 @@ class ExportApp:
             self.tasks.delete(item)
         self.update_count()
         self._sync_action_states()
-        self.persist_tasks()
         self.status_var.set("已清空台区任务列表")
         self.log("已清空台区任务列表。")
 
@@ -2352,7 +2321,6 @@ class ExportApp:
                     self.old_orders.see(last_item)
                 self.update_old_count()
                 self._sync_action_states()
-                self.persist_tasks()
                 if clear_entry:
                     self.old_order_var.set("")
                     self.old_order_entry.focus_set()
@@ -2475,7 +2443,6 @@ class ExportApp:
                     self.old_log(f"刷新时未查到工单 {order_id}。", level="warn")
 
             self.update_old_count()
-            self.persist_tasks()
             msg = f"已刷新 {updated} 个旧工单信息"
             if missing:
                 msg += f"，未查到 {missing} 个"
@@ -2497,7 +2464,6 @@ class ExportApp:
         self._reapply_tree_tags(self.old_orders, self.old_row_status)
         self.update_old_count()
         self._sync_action_states()
-        self.persist_tasks()
         self.status_var.set(f"已删除 {len(selected)} 个旧工单任务")
 
     def clear_all_old_orders(self) -> None:
@@ -2517,7 +2483,6 @@ class ExportApp:
             self.old_orders.delete(item)
         self.update_old_count()
         self._sync_action_states()
-        self.persist_tasks()
         self.status_var.set("已清空旧工单任务列表")
         self.old_log("已清空旧工单任务列表。")
 
@@ -2686,7 +2651,6 @@ class ExportApp:
         else:
             status = f"完成：成功 {summary.succeeded}，失败 {summary.failed}"
         self.set_busy(False, status, active_tab=active_tab)
-        self.persist_tasks()
         level = "warn" if (summary.cancelled or summary.failed) else "success"
         log_fn(f"本次任务结束：成功 {summary.succeeded}，失败 {summary.failed}。", level=level)
 
@@ -2793,7 +2757,6 @@ class ExportApp:
             highlightthickness=1,
             bd=0,
         )
-        table_wrap.pack(fill="both", expand=True)
 
         tree = ttk.Treeview(
             table_wrap,
@@ -2821,7 +2784,6 @@ class ExportApp:
         reload_rows()
 
         form_border, form = _make_card(frame, padding=(12, 10))
-        form_border.pack(fill="x", pady=(12, 0))
 
         form_title = ttk.Label(form, text="添加供电单位", style="SectionTitle.TLabel")
         form_title.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
@@ -2880,7 +2842,7 @@ class ExportApp:
                 )
             self.station_var.set(self.station_name_by_code.get(self.selected_station_code, ""))
             reload_rows()
-            self.persist_tasks()
+            self.persist_stations()
 
         def save_or_add_station() -> None:
             code, name = code_var.get().strip(), name_var.get().strip()
@@ -2937,7 +2899,9 @@ class ExportApp:
             sync_station_changes()
 
         controls = ttk.Frame(frame, style="Dialog.TFrame")
-        controls.pack(fill="x", pady=(12, 0))
+        controls.pack(side="bottom", fill="x", pady=(12, 0))
+        form_border.pack(side="bottom", fill="x", pady=(12, 0))
+        table_wrap.pack(side="top", fill="both", expand=True)
         ttk.Button(controls, text="编辑所选", style="Secondary.TButton", command=start_edit).pack(
             side="left"
         )
@@ -3344,10 +3308,10 @@ class ExportApp:
                 self.old_output_var.set(my_out_var.get().strip())
                 self.settings["old_order_output_dir"] = self.old_output_var.get()
 
-                self.settings["tasks"] = self.tasks_list()
                 self.settings["stations"] = self.station_options
                 self.settings["selected_station_code"] = self.selected_station_code
-                self.settings["old_orders"] = self.old_orders_list()
+                self.settings.pop("tasks", None)
+                self.settings.pop("old_orders", None)
                 save_settings(self.settings)
             except (OSError, RuntimeError) as exc:
                 messagebox.showerror("保存失败", str(exc), parent=dialog)

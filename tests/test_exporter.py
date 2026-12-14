@@ -85,6 +85,7 @@ class ExporterHelpersTest(unittest.TestCase):
         self.assertEqual(tasks[1]["user_count"], "-")
         self.assertEqual(tasks[2]["tg_name"], "示例台区")
         self.assertEqual(tasks[2]["user_count"], "42")
+        self.assertEqual(normalize_tasks(None, {}), [])
 
     def test_write_encrypted_archive_aes256(self) -> None:
         import pyzipper

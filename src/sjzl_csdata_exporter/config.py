@@ -25,20 +25,7 @@ DEFAULT_STATIONS: list[tuple[str, str]] = [
     ("434010910", "滨江供电服务站"),
 ]
 
-DEFAULT_TASKS: list[tuple[str, str]] = [
-    ("434010506", "0100342207"),
-    ("434010506", "0100593662"),
-    ("434010506", "0100309922"),
-    ("434010506", "0100278273"),
-    ("434010506", "0100334719"),
-    ("434010506", "0199964028"),
-    ("434010506", "0100428807"),
-    ("434010506", "0100336984"),
-    ("434010506", "0100350741"),
-    ("434010506", "0199964029"),
-    ("434010506", "0100338183"),
-    ("434010506", "0100424499"),
-]
+DEFAULT_TASKS: list[tuple[str, str]] = []
 
 SQL_TQ = """
 SELECT
@@ -245,7 +232,7 @@ def normalize_tasks(
     station_name_by_code: dict[str, str],
 ) -> list[dict[str, str]]:
     """兼容旧版列表格式与新版字典格式的任务配置。"""
-    source = raw_tasks if isinstance(raw_tasks, list) else DEFAULT_TASKS
+    source = raw_tasks if isinstance(raw_tasks, list) else []
     result: list[dict[str, str]] = []
     for task in source:
         if isinstance(task, dict):
